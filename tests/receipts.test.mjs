@@ -11,6 +11,13 @@ test('public receipts preserve only the stable fact receipt association for GM c
   assert.equal(Object.hasOwn(publicReceipt({id:'legacy',status:'rendered',text:'Old prose.'}),'factReceiptId'),false);
 });
 
+test('public failure receipts expose bounded codes and the known preparation stage without raw error material',()=>{
+  const value=publicReceipt({id:'failed',status:'failed',errorCode:'INPUT_BUDGET',errorStage:'rp-context.prepare',error:new Error('SECRET'),stack:'SECRET',message:'SECRET'});
+  assert.equal(value.errorCode,'INPUT_BUDGET');assert.equal(value.errorStage,'rp-context.prepare');assert.doesNotMatch(JSON.stringify(value),/SECRET/u);
+  const unsafe=publicReceipt({errorCode:'SECRET details /private',errorStage:'SECRET provider stage'});
+  assert.equal(unsafe.errorCode,undefined);assert.equal(unsafe.errorStage,undefined);
+});
+
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'rp-receipts-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

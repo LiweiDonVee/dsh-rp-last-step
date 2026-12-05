@@ -7,7 +7,7 @@ test('effective narratives follow content replacements while retaining the actua
   assert.equal(typeof readers.readNarratives,'function');
   const events=baseEvents();events.push(replacement(events));
   const records=readers.readNarratives('story',events);
-  assert.deepEqual(records,[{id:JSON.stringify([presentationId,10]),ref:{...baseRef(),resultSeq:10},turn:1,action:'Push the gate.',text:'The closed gate resists.',createdAt:'2026-10-25T00:00:00Z'}]);
+  assert.deepEqual(records,[{id:JSON.stringify([presentationId,10]),ref:{...baseRef(),resultSeq:10},turn:1,action:'Push the gate.',actionSource:{messageId:'user',seq:2},text:'The closed gate resists.',createdAt:'2026-10-25T00:00:00Z'}]);
   assert.equal(events[5].data.meta.rpLastStep.record.text,'The gate stays shut.');
 });
 
@@ -17,6 +17,22 @@ test('canonical narrative revisions preserve the original fact receipt associati
   events.push(replacement(events));
   assert.equal(readers.readNarratives('story',events)[0].factReceiptId,'fact-turn');
   assert.equal(readers.readNarratives('story',events)[0].text,'The closed gate resists.');
+});
+
+test('reading provenance preserves the exact player request and exposes only validated owner metadata',()=>{
+  const events=baseEvents(),record=events[5].data.meta.rpLastStep.record;events[2].data.source.rpcId='opening-request';record.playerAction='Frozen original action.';record.ownerOperation={schemaVersion:1,kind:'regenerate-prose',operationId:'owner-1',requestHash:'a'.repeat(64)};
+  for(const event of events)if(event.seq>=3){event.seq++;if(event.sourceEventSeqs)event.sourceEventSeqs=event.sourceEventSeqs.map(seq=>seq>=3?seq+1:seq);}
+  events.splice(3,0,{seq:3,type:'user/message',surfaceOp:'append',data:{id:'owner-control',role:'user',source:{kind:'rp-last-step-owner',operation:'regenerateProse',operationId:'owner-1'},content:[{type:'text',text:'Only rp_present, do not simulate.'}]}});
+  const value=readers.readNarratives('story',events)[0];assert.equal(value.action,'Frozen original action.');assert.equal(value.actionSource,undefined);assert.deepEqual(value.ownerOperation,record.ownerOperation);
+  record.ownerOperation.requestHash='invalid';assert.equal(readers.readNarratives('story',events)[0].ownerOperation,undefined);
+});
+
+test('an owner fact presentation exposes player provenance only through the actual native receipt source',()=>{
+  const events=baseEvents(),record=events[5].data.meta.rpLastStep.record;record.factReceiptId='fact-1';record.playerAction='Push the gate.';record.ownerOperation={schemaVersion:1,kind:'present-fact',operationId:'present-owner',requestHash:'b'.repeat(64)};events[2].data.source.rpcId='player-request';
+  for(const event of events)if(event.seq>=3){event.seq+=3;if(event.sourceEventSeqs)event.sourceEventSeqs=event.sourceEventSeqs.map(seq=>seq>=3?seq+3:seq);}
+  const receipt={schemaVersion:1,id:'fact-1',sessionId:'story',kind:'turn',packet:{playerAction:'Push the gate.'},source:{assistantMessageId:'fact-assistant',callId:'fact-call',callSeq:4,turnStartSeq:1}};
+  events.splice(3,0,{seq:3,type:'assistant/message',surfaceOp:'append',data:{turn:1,step:0,message:{id:'fact-assistant',role:'assistant',source:{kind:'model'},content:[{type:'tool-call',id:'fact-call',name:'rp_commit_turn',arguments:'{}'}]}}},{seq:4,type:'tool/call',data:{turn:1,step:0,callId:'fact-call',name:'rp_commit_turn',arguments:'{}'}},{seq:5,type:'tool/result',surfaceOp:'append',sourceEventSeqs:[4],data:{turn:1,step:0,message:{role:'tool',source:{kind:'tool',callId:'fact-call'},toolCallId:'fact-call',content:[{type:'text',text:JSON.stringify(receipt)}]}}});
+  assert.deepEqual(readers.readNarratives('story',events)[0].actionSource,{messageId:'user',requestId:'player-request',seq:2});events[4].data.name='foreign-tool';assert.equal(readers.readNarratives('story',events)[0].actionSource,undefined);
 });
 
 test('compaction preserves effective originals but a branch replacement removes them',()=>{

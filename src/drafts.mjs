@@ -22,8 +22,14 @@ export async function createDraftStore({directory}){
   return Object.freeze({
     setMutationGate(gate){mutationGate=gate;},
     drain:()=>serial(()=>{}),
-    create(input){const captured=structuredClone(input);if(!validNarrativeRef(captured.basedOn)||captured.basedOn.sessionId!==captured.sessionId||!statuses.has(captured.status)||!['writer','manual'].includes(captured.kind)||typeof captured.text!=='string')throw new PresetError('INVALID_DRAFT','A valid story candidate is required');return serial(()=>mutationGate(async()=>{const state=await read(),value={id:randomUUID(),version:1,sessionId:captured.sessionId,basedOn:captured.basedOn,...captured.factReceiptId?{factReceiptId:captured.factReceiptId}:{},kind:captured.kind,text:captured.text,status:captured.status,createdAt:new Date().toISOString()};state.drafts[value.id]=[value];await write(state);return structuredClone(value);}));},
+    create(input,draftId=randomUUID()){const captured=structuredClone(input);if(!validNarrativeRef(captured.basedOn)||captured.basedOn.sessionId!==captured.sessionId||!statuses.has(captured.status)||!['writer','manual'].includes(captured.kind)||typeof captured.text!=='string')throw new PresetError('INVALID_DRAFT','A valid story candidate is required');return serial(()=>mutationGate(async()=>{
+      const state=await read();
+      if(Object.hasOwn(state.drafts,draftId))throw new PresetError('DRAFT_CONFLICT','This candidate already exists',409);
+      const value={id:draftId,version:1,sessionId:captured.sessionId,basedOn:captured.basedOn,...captured.factReceiptId?{factReceiptId:captured.factReceiptId}:{},kind:captured.kind,text:captured.text,status:captured.status,createdAt:new Date().toISOString()};
+      state.drafts[value.id]=[value];await write(state);return structuredClone(value);
+    }));},
     get(input){return serial(async()=>publicDraft(owned(await read(),input.sessionId,input.draftId)));},
+    getVersion(input){return serial(async()=>{const state=await read();owned(state,input.sessionId,input.draftId);const value=state.drafts[input.draftId].find(value=>value.version===input.version);if(!value)throw new PresetError('DRAFT_VERSION_NOT_FOUND','The candidate version was not recorded',404);return publicDraft(value);});},
     withVersion(input,work){return serial(async()=>{const current=owned(await read(),input.sessionId,input.draftId);if(current.version!==input.expectedDraftVersion||current.status!=='ready')throw new PresetError('DRAFT_VERSION_CONFLICT','The previewed candidate version changed; reload before adopting',409);return work(publicDraft(current));});},
     list(sessionId){return serial(async()=>Object.values((await read()).drafts).map(versions=>versions.at(-1)).filter(value=>value.sessionId===sessionId).map(publicDraft).reverse());},
     edit(input){if(typeof input.text!=='string'||!input.text.trim())throw new PresetError('INVALID_DRAFT','Candidate text must be nonempty');return revise(input,value=>({text:value.text,kind:'manual',status:'ready'}));},

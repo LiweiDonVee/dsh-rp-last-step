@@ -1,17 +1,19 @@
 import { PresetError } from './core.mjs';
 import {validNarrativeRef} from './narratives.mjs';
+import {operationAccepted,validateOperationIdentity,validateOperationRequest} from './operations.mjs';
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const id = (value) => typeof value === 'string' && Boolean(value.trim()) && value.length <= 256;
 const revision = (value) => Number.isSafeInteger(value) && value >= 0;
 const version = (value) => Number.isSafeInteger(value) && value >= 1;
 const fields = {
-  state: ['sessionId'], profile: ['profileId', 'version'], source: ['sourceId'],
+  state: ['sessionId'], profileCatalog: [], profile: ['profileId', 'version'], source: ['sourceId'],
   createProfile: ['name', 'expectedRevision'], importSillyTavern: ['rawText', 'name', 'orderCharacterId', 'expectedRevision'],
   saveProfile: ['profile', 'expectedRevision'], bindSession: ['sessionId', 'profileId', 'version', 'expectedRevision'],
   preview: ['profile', 'sessionId', 'phase', 'variables'], migrate: ['sessionId', 'profileId', 'version', 'expectedRevision'],
   narratives:['sessionId'],presentationSummaries:['sessionId'],drafts:['sessionId'],material:['sessionId','presentationId'],createDraft:['sessionId','basedOn','instruction','kind','text'],editDraft:['sessionId','draftId','text','expectedDraftVersion'],adoptDraft:['sessionId','draftId','expectedNarrative','expectedDraftVersion'],retryPresentation:['sessionId','presentationId'],
   storyHistory:['sessionId'],presentFact:['sessionId','factReceiptId','operationId'],regenerateProse:['sessionId','basedOn','operationId','instruction'],
+  submitOperation:['sessionId','operationId','kind','input'],operation:['sessionId','operationId'],operations:['sessionId'],cancelOperation:['sessionId','operationId'],
 };
 const writes = new Set(['createProfile', 'importSillyTavern', 'saveProfile', 'bindSession', 'migrate']);
 const failure = (status, code, message, diagnostics) => Response.json({ error: { code, message, ...(diagnostics === undefined ? {} : { diagnostics }) } }, { status, headers: { 'cache-control': 'no-store' } });
@@ -26,6 +28,10 @@ function errorResponse(error) {
 
 function valid(input) {
   if (!object(input) || !Object.hasOwn(fields, input.action) || Object.keys(input).some((key) => key !== 'action' && !fields[input.action].includes(key))) return false;
+  if(['submitOperation','operation','operations','cancelOperation'].includes(input.action)){
+    const {action,...args}=input;
+    try{if(action==='submitOperation')validateOperationRequest(args);else validateOperationIdentity(args,action==='operations');return true;}catch{return false;}
+  }
   if (writes.has(input.action) && !revision(input.expectedRevision)) return false;
   if (['state', 'bindSession', 'migrate'].includes(input.action) && !id(input.sessionId)) return false;
   if (['profile', 'bindSession', 'migrate'].includes(input.action) && !id(input.profileId)) return false;
@@ -75,7 +81,7 @@ export function createRpLastStepRoutes(service) {
         request.signal.throwIfAborted();
         const { action, ...args } = input;
         const result = action === 'state' ? await service.state(input.sessionId, request.signal) : await service[action](args, request.signal);
-        return Response.json(result, { headers: { 'cache-control': 'no-store' } });
+        return Response.json(result, { status:action==='submitOperation'&&result[operationAccepted]?202:200,headers: { 'cache-control': 'no-store' } });
       } catch (error) { return errorResponse(error); }
     },
     async events(request) {

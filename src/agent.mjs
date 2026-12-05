@@ -37,14 +37,14 @@ function caller(service, exec) {
   return { agent, sessionId, signal: exec.signal };
 }
 
-function terminalContext(exec, sessionId) {
+function terminalContext(exec, sessionId, sole) {
   const messages = exec.agent.session.deriveMessages();
   const message = messages.findLast((item) => item.role === 'assistant');
   const calls = message?.content?.filter((item) => item.type === 'tool-call') ?? [];
   if (exec.parent !== undefined || exec.callId !== exec.rootCallId || typeof exec.callId !== 'string'
-    || typeof message?.id !== 'string' || !message.id || calls.length !== 1
-    || calls[0].id !== exec.callId || calls[0].name !== 'rp_present') {
-    throw new PresetError('PRESENTATION_NOT_TERMINAL', 'rp_present must be the sole direct tool call after all simulation and other tools have finished', 409);
+    || typeof message?.id !== 'string' || !message.id || sole && calls.length !== 1
+    || calls.at(-1)?.id !== exec.callId || calls.at(-1)?.name !== 'rp_present') {
+    throw new PresetError('PRESENTATION_NOT_TERMINAL', sole ? 'Owner writer regeneration and frozen retry require rp_present as the sole direct tool call' : 'rp_present must be the last direct tool call in the assistant batch', 409);
   }
   return JSON.stringify([sessionId, message.id, exec.callId]);
 }
@@ -153,11 +153,11 @@ export function registerRpLastStepAgent(ctx, service) {
     });
     add({
       name: 'rp_present',
-      description: 'After all simulation and tool results are resolved, submit only player-visible facts for isolated final prose. Call this alone in a new tool-call message; successful presentation ends the turn.',
+      description: 'Submit isolated final prose as the last direct tool call in the assistant batch, after preceding simulation and tools; success ends the turn. In a GM-bound story use factReceiptId from the committed facts, including retry after a failure before writer inputs were frozen. Use rewriteOf only for an eligible frozen failure listed with canRetry. rewriteOf and regenerateOf require a sole direct call. regenerateOf is supplied only by an exact owner UI dispatch; ordinary model turns must not choose it.',
       parameters: {...schema({ packet: schema({
         playerAction: string, sceneInstruction: string, resolvedChanges: strings, visibleConsequences: strings,
         openHooks: strings, proseConstraints: strings, publicFactRefs: strings, variables: { type: 'object' },
-      }, ['playerAction']),rewriteOf:string,factReceiptId:string,regenerateOf:string }),oneOf:[{required:['packet']},{required:['rewriteOf']},{required:['factReceiptId']},{required:['regenerateOf']}]},
+      }, ['playerAction']),rewriteOf:{...string,description:'Eligible frozen failed presentation ID from catalog.presentations with canRetry; retries only its frozen writer inputs.'},factReceiptId:{...string,description:'Committed GM fact receipt ID. Normal GM-bound presentation mode and retry entry after failure before inputs were frozen; preserve settled facts.'},regenerateOf:{...string,description:'Owner UI dispatch only: the exact captured successful presentation ID. Ordinary model turns must not select this mode.'} }),oneOf:[{required:['packet']},{required:['rewriteOf']},{required:['factReceiptId']},{required:['regenerateOf']}]},
       output: {
         schema: { type: 'object', properties: { id: string, status: { type: 'string', enum: ['rendered', 'complete'] }, text: string, factReceiptId: string }, required: ['id', 'status', 'text'] },
         render: (_args, value) => [{ type: 'text', text: value.text }],
@@ -166,7 +166,7 @@ export function registerRpLastStepAgent(ctx, service) {
       async execute(args, exec) {
         argumentsFor(args, ['packet','rewriteOf','factReceiptId','regenerateOf']);
         const input = caller(service, exec);
-        const contextKey = terminalContext(exec, input.sessionId);
+        const contextKey = terminalContext(exec, input.sessionId, args.rewriteOf !== undefined || args.regenerateOf !== undefined);
         if(['packet','rewriteOf','factReceiptId','regenerateOf'].filter(key=>args[key]!==undefined).length!==1||['rewriteOf','factReceiptId','regenerateOf'].some(key=>args[key]!==undefined&&(typeof args[key]!=='string'||!args[key].trim())))throw new PresetError('INVALID_TOOL_ARGUMENTS','Provide exactly one presentation mode');
         const request=args.regenerateOf!==undefined?{regenerateOf:args.regenerateOf}:args.factReceiptId!==undefined?{factReceiptId:args.factReceiptId}:args.rewriteOf===undefined?{packet:normalizeDirectionPacket(args.packet)}:{rewriteOf:args.rewriteOf};
         const result = await service.present({ ...input, ...request, contextKey, callId: exec.callId });
@@ -191,7 +191,7 @@ export function registerRpLastStepAgent(ctx, service) {
     }));
     for (const entry of [
       { name: 'rp-last-step-binding', order: 300, text: (context) => snapshot(context).bindingMarker },
-      { name: 'rp-last-step-workflow', order: 301, text: (context) => snapshot(context).enabled ? 'Resolve simulation and all tool results before final presentation. Preserve player control and authoritative outcomes. Manage only the bound session overlay through rp_last_step_catalog/read/patch; owner locks and required modules are enforced. Finish with rp_present as the sole direct tool call in a new assistant message, using only public facts and explicit variables. For an explicit prose-only retry, inspect catalog.presentations for canRetry and call rp_present with rewriteOf only; do not rerun settled facts or tools. Wait for success; do not echo the resulting prose.' : '' },
+      { name: 'rp-last-step-workflow', order: 301, text: (context) => snapshot(context).enabled ? 'Resolve simulation and tool results before final presentation. Preserve player control and authoritative outcomes. Manage only the bound session overlay through rp_last_step_catalog/read/patch; owner locks and required modules are enforced. Finish with rp_present as the last direct tool call in the assistant batch. In a GM-bound story use the committed factReceiptId for normal presentation and retry after a failure before writer inputs were frozen. For a frozen failure, inspect catalog.presentations for canRetry and use rewriteOf only when eligible. rewriteOf and regenerateOf require a sole direct call. Preserve settled facts and do not rerun their tools. regenerateOf is reserved for the exact owner UI dispatch and must not be selected by ordinary model turns. Wait for success; do not echo the resulting prose.' : '' },
       { name: 'rp-last-step-agent', order: 302, text: (context) => snapshot(context).agentContext },
     ]) disposers.push(ctx.systemPrompt.context({ ...entry, required: true, interpolate: false }));
   } catch (error) {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PresetError } from '../src/core.mjs';
 import * as module from '../src/routes.mjs';
+import {operationAccepted} from '../src/operations.mjs';
 const request = (body, signal) => new Request('http://localhost/api/rp-last-step/request', { method: 'POST', body: JSON.stringify(body), signal });
 
 function fixture() {
@@ -40,6 +41,15 @@ test('dispatches only the exact owner library and session DTOs', async () => {
     assert.equal(call.args[1] instanceof AbortSignal, true);
   }
   assert.equal(f.calls.length, 9);
+});
+
+test('operation routes return a persisted new ACK as 202 and duplicate as 200, with no HTTP signal in admitted work',async()=>{
+  const calls=[],body={action:'submitOperation',sessionId:'story',operationId:'owner-1',kind:'presentFact',input:{factReceiptId:'fact-1'}};
+  const envelope={schemaVersion:1,operation:{operationId:'owner-1',sessionId:'story',kind:'presentFact',status:'accepted',revision:1}},service={submitOperation:async(input,signal)=>{calls.push({input,signal});const value=structuredClone(envelope);if(calls.length===1)Object.defineProperty(value,operationAccepted,{value:true});return value;}};
+  const routes=module.createRpLastStepRoutes(service),abort=new AbortController(),first=await routes.request(request(body,abort.signal));assert.equal(first.status,202);assert.deepEqual(await first.json(),envelope);abort.abort();
+  assert.equal((await routes.request(request(body))).status,200);assert.equal(Object.hasOwn(calls[0].input,'signal'),false);
+  for(const invalid of [{...body,input:{...body.input,sessionId:'other'}},{...body,input:{...body.input,operationId:'hidden'}},{...body,input:{...body.input,signal:{}}},{...body,input:{...body.input,model:{}}},{...body,kind:'proxy'}])assert.equal((await routes.request(request(invalid))).status,400);
+  assert.equal(calls.length,2);
 });
 
 test('owner draft and material actions validate exact references and refuse hidden extra fields',async()=>{

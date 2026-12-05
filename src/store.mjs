@@ -137,7 +137,7 @@ export async function createPresetStore({ directory } = {}) {
         requireId(profileId, 'Profile id');
         const profile = selectedProfile(state, profileId, version);
         if (!profile) throw new PresetError('PROFILE_NOT_FOUND', `Unknown profile version ${profileId}:${version ?? 'latest'}`, 404);
-        if (profile.status !== 'ready' || profile.entries.some((entry) => entry.enabled && entry.phase === 'unclassified')) {
+        if (profile.status !== 'ready' || profile.entries.some((entry) => entry.enabled && entry.required && entry.phase === 'unclassified')) {
           throw new PresetError('PROFILE_NOT_READY', 'Session bindings require an adapted ready profile', 409);
         }
         put(state.bindings, sessionId, { profileId: profile.id, version: profile.version, overlay: emptyOverlay() });
@@ -154,7 +154,7 @@ export async function createPresetStore({ directory } = {}) {
         if(captured.expectedRevision!==state.revision)throw new PresetError('REVISION_CONFLICT','The preset library changed before child inheritance',409);
         const profile=selectedProfile(state,captured.profileId,captured.version);
         if(!profile)throw new PresetError('PROFILE_NOT_FOUND','The captured profile version is unavailable',404);
-        if(profile.status!=='ready'||profile.entries.some(entry=>entry.enabled&&entry.phase==='unclassified'))throw new PresetError('PROFILE_NOT_READY','The captured profile must be ready',409);
+        if(profile.status!=='ready'||profile.entries.some(entry=>entry.enabled&&entry.required&&entry.phase==='unclassified'))throw new PresetError('PROFILE_NOT_READY','The captured profile must be ready',409);
         const overlay=applyAgentOperations(profile,captured.overlay,[]);
         put(state.bindings,sessionId,{profileId:profile.id,version:profile.version,overlay});state.revision++;await writeState(state);return{revision:state.revision};
         });
@@ -187,7 +187,7 @@ export async function createPresetStore({ directory } = {}) {
       const captured=detached(input);requireId(captured.key,'Builtin key');
       if(!record(captured.profile)||Object.keys(captured.profile).some(key=>!['name','entries'].includes(key)))throw new PresetError('INVALID_BUILTIN','Builtin profiles accept only name and entries');
       const normalized=validateProfile({...captured.profile,id:'builtin',version:1,status:'ready',sourceId:null});
-      if(normalized.entries.some(entry=>entry.enabled&&entry.phase==='unclassified'))throw new PresetError('PROFILE_NOT_READY','Builtin profiles require classified modules',409);
+      if(normalized.entries.some(entry=>entry.enabled&&entry.required&&entry.phase==='unclassified'))throw new PresetError('PROFILE_NOT_READY','Builtin profiles require classified required modules',409);
       const hash=digest(normalized);
       return serial(async()=>{
         const state=await readState(),prior=state.builtins&&has(state.builtins,captured.key)?state.builtins[captured.key]:null;

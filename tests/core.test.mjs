@@ -128,13 +128,16 @@ test('render compilation excludes agent instructions and preserves static role a
   assert.notEqual(render.hash, compileProfile(preset, emptyOverlay(), { phase: 'agent' }).hash);
 });
 
-test('drafts, unclassified active entries, missing macros and unmapped markers block strict compilation', () => {
+test('drafts still block production while optional unclassified entries, macros and markers are reported without blocking', () => {
   const imported = importSillyTavern('{"prompts":[{"identifier":"one","content":"{{char}}"}]}');
   assert.equal(compileProfile(imported.profile, emptyOverlay()).blocked, true);
-  assert.equal(compileProfile(imported.profile, emptyOverlay(), { allowDraft: true }).blocked, true);
+  assert.equal(compileProfile(imported.profile, emptyOverlay(), { allowDraft: true }).blocked, false);
   const ready = profile([{ id: 'style', content: '{{unknown}} {{setvar::trust::3}}' }, { id: 'history', marker: true, content: '' }]);
   const output = compileProfile(ready, emptyOverlay());
-  assert.equal(output.blocked, true);
+  assert.equal(output.blocked, false);
+  assert.equal(output.text, '{{unknown}} {{setvar::trust::3}}');
+  assert.deepEqual(output.entries.map(item=>item.id), ['style']);
+  assert.ok(output.diagnostics.every(item=>item.severity==='warning'));
   assert.ok(output.diagnostics.some(({ code }) => code === 'UNRESOLVED_MACRO'));
   assert.ok(output.diagnostics.some(({ code }) => code === 'UNMAPPED_MARKER'));
   const preview = profile([{ id: 'one' }], { status: 'draft' });
@@ -142,9 +145,18 @@ test('drafts, unclassified active entries, missing macros and unmapped markers b
   assert.equal(compileProfile(preview, emptyOverlay(), { allowDraft: true }).blocked, false);
 });
 
+test('required classification, marker values and runtime slots remain blocking while optional locked literal text is preserved',()=>{
+  for(const extra of [{phase:'unclassified',content:'Keep'},{marker:true,content:''},{content:'Outcome {{requiredFact}}'}]){
+    const output=compileProfile(profile([{id:'required',required:true,...extra}]),emptyOverlay());
+    assert.equal(output.blocked,true);assert.ok(output.diagnostics.some(item=>item.severity==='error'));
+  }
+  const preset=profile([{id:'literal',locked:true,content:'Literal {{unknown text}} and {{not_known}}'}]),before=structuredClone(preset);
+  const output=compileProfile(preset,emptyOverlay());assert.equal(output.blocked,false);assert.equal(output.text,preset.entries[0].content);assert.deepEqual(preset,before);
+});
+
 test('runtime values win over local fills, remain immutable, and unavailable facts are blocked', () => {
   const preset = profile([
-    { id: 'locked', locked: true, content: 'Result {{result}}; {{tone}}', fills: { tone: 'fixed' } },
+    { id: 'locked', locked: true, required: true, content: 'Result {{result}}; {{tone}}', fills: { tone: 'fixed' } },
     { id: 'editable', content: 'Style {{tone}}, outcome {{result}}' },
     { id: 'history', marker: true, content: '' },
   ]);
@@ -217,5 +229,6 @@ test('failed batches are atomic and fills for special entry IDs stay local', () 
   const compiled = compileProfile(preset, overlay);
   assert.equal(compiled.entries[0].content, 'local');
   assert.equal(compiled.entries[1].content, '{{tone}}');
-  assert.equal(compiled.blocked, true);
+  assert.equal(compiled.blocked, false);
+  assert.ok(compiled.diagnostics.some(item=>item.code==='UNRESOLVED_MACRO'&&item.severity==='warning'));
 });

@@ -7,6 +7,7 @@ import {createHash} from 'node:crypto';
 import { createPresetStore } from '../src/store.mjs';
 import {createReceiptStore} from '../src/receipts.mjs';
 import {PresetError} from '../src/core.mjs';
+import {createOperationStore,operationAccepted} from '../src/operations.mjs';
 import * as module from '../src/host.mjs';
 import {baseEvents,replacement} from './fixtures/narrative-events.mjs';
 const entry = (id, content, extra = {}) => ({ id, name: id, content, role: 'system', order: 0, enabled: true, required: false, locked: false, phase: 'render', ...extra });
@@ -83,6 +84,7 @@ async function fixture(t, options = {}) {
   agents.set('code', makeAgent('code'));
   let current = agents.get('story');
   ctx.agents = { get: (id) => agents.get(id), list: () => [...agents.values()], currentInitiator: () => current };
+  ctx.sessions = { flush: async () => {} };
   const effectiveMode = (agent) => {
     const scope = toolScopes.get(agent);
     return scope?.mode ?? (scope?.parent ? effectiveMode(scope.parent) : options.defaultToolMode ?? 'native');
@@ -168,6 +170,29 @@ async function bind(f, profile = ready()) {
   const saved = await f.host.saveProfile({ profile, expectedRevision: (await f.store.snapshot()).revision });
   await f.host.bindSession({ sessionId: 'story', profileId: saved.profileId, version: saved.version, expectedRevision: saved.revision });
 }
+
+test('global profile catalog reads the real revision without a session, excludes bodies, and keeps review CAS',async t=>{
+  const f=await fixture(t),initial=await f.host.profileCatalog({});
+  assert.deepEqual(initial,{revision:0,profiles:[]});
+  const rawText='{"prompts":[{"identifier":"rule","name":"Rule","content":"PRIVATE_PROFILE_BODY","enabled":true}]}';
+  const imported=await f.host.importSillyTavern({rawText,name:'Reviewed preset',expectedRevision:initial.revision});
+  const file=join(f.directory,'presets','preset-store.json'),before=await readFile(file,'utf8'),first=await f.host.profileCatalog({}),again=await f.host.profileCatalog({});
+  assert.deepEqual(first,again);assert.equal(await readFile(file,'utf8'),before);
+  assert.equal(f.remoteCalls.length,0);
+  assert.deepEqual(first,{revision:imported.revision,profiles:[{id:imported.profileId,name:'Reviewed preset',version:1,status:'draft',entryCount:1}]});
+  assert.doesNotMatch(JSON.stringify(first),/PRIVATE|rawText|sourceId|entries|bindings/u);
+  const selected=await f.host.profile({profileId:imported.profileId,version:1});
+  const reviewed=structuredClone(selected.profile);reviewed.entries[0].phase='render';reviewed.status='ready';
+  assert.equal((await f.host.preview({profile:reviewed,phase:'agent',variables:{}})).blocked,false);
+  assert.equal((await f.host.preview({profile:reviewed,phase:'render',variables:{}})).blocked,false);
+  const saved=await f.host.saveProfile({profile:reviewed,expectedRevision:selected.revision});
+  await assert.rejects(f.host.saveProfile({profile:reviewed,expectedRevision:selected.revision}),{code:'REVISION_CONFLICT'});
+  await assert.rejects(f.host.saveProfile({profile:reviewed,expectedRevision:saved.revision}),{code:'PROFILE_VERSION_CONFLICT'});
+  const current=await f.host.profileCatalog({});
+  assert.deepEqual(current.profiles,[{id:imported.profileId,name:'Reviewed preset',version:2,status:'ready',entryCount:1}]);
+  assert.equal(current.revision,saved.revision);assert.equal((await f.host.profile({profileId:imported.profileId,version:1})).profile.status,'draft');
+  assert.equal((await f.host.source({sourceId:selected.profile.sourceId})).source.rawText,rawText);
+});
 test('owner narrative reads verify explicit lineage without re-entering online GM lookup',async t=>{
   const f=await fixture(t);let online=0,observed=0;
   f.services.rpGM={sessionLineage:async()=>{online++;throw Object.assign(new Error('Online GM restore queue would be re-entered'),{code:'ONLINE_LINEAGE_REENTRY'});}};
@@ -187,9 +212,10 @@ async function revisionFixture(t,{legacy=false,stages,projection:providedProject
   agent.status='idle';agent.session.header={id:'story'};agent.session.snapshotEvents=()=>structuredClone(events);agent.session.deriveMessages=()=>events.filter(event=>event.type==='assistant/message').map(event=>event.data.message);
   const append=(type,data,intent={})=>{const event={seq:events.length,type,data:structuredClone(data),...intent};events.push(event);f.ctx.emit('session/event',agent.session,event);return event;};agent.session.append=append;
   agent.ctx.tools.guard=guard=>{guards.add(guard);return()=>guards.delete(guard);};
-  async function canonical(args,currentTurn){
+  async function canonical(args,currentTurn,preceding=[]){
     const callId='call-'+events.length,assistant='assistant-'+events.length;
-    append('assistant/message',{turn:currentTurn,step:1,message:{id:assistant,role:'assistant',source:{kind:'model'},content:[{type:'tool-call',id:callId,name:'rp_present',arguments:JSON.stringify(args)}]}},{surfaceOp:'append'});
+    append('assistant/message',{turn:currentTurn,step:1,message:{id:assistant,role:'assistant',source:{kind:'model'},content:[...preceding.map(item=>({type:'tool-call',...item,arguments:'{}'})),{type:'tool-call',id:callId,name:'rp_present',arguments:JSON.stringify(args)}]}},{surfaceOp:'append'});
+    for(const item of preceding){const source=append('tool/call',{turn:currentTurn,step:1,callId:item.id,name:item.name,arguments:'{}'});append('tool/result',{turn:currentTurn,step:1,message:{id:'result-'+item.id,role:'tool',source:{kind:'tool',callId:item.id},toolCallId:item.id,isError:false,content:[{type:'text',text:'Preceding tool completed.'}]}},{surfaceOp:'append',sourceEventSeqs:[source.seq]});}
     const call=append('tool/call',{turn:currentTurn,step:1,name:'rp_present',callId,arguments:JSON.stringify(args)}),tool=f.ctxTools.get('rp_present');
     const exec={agent,name:'rp_present',arguments:args,callId,rootCallId:callId,signal:new AbortController().signal,concludeTurn(){}};
     for(const guard of guards){const denied=guard(exec);if(denied)throw new PresetError('TOOL_DENIED',denied,409);}
@@ -200,8 +226,18 @@ async function revisionFixture(t,{legacy=false,stages,projection:providedProject
   const next=async proposal=>{const handlers=[...f.ctx.listeners.get('agent/pre-step')??[]];const step=index=>handlers[index]?handlers[index](proposal,()=>step(index+1)):Promise.resolve({kind:'enter',messages:proposal.messages});return step(0);};
   agent.followup=message=>{agent.status='running';work=Promise.resolve().then(async()=>{turn++;append('turn/start',{turn});const decision=await next({agent,turn,step:1,messages:[message],signal:new AbortController().signal});if(decision.kind==='enter'){for(const admitted of decision.messages)append('user/message',admitted,{surfaceOp:'append'});counts.main++;const instruction=message.content[0].text;const args=dispatchArgs??JSON.parse(instruction.match(/rp_present\((\{.*\})\)/u)[1]);await canonical(args,turn).catch(()=>{});}append('turn/end',{turn,reason:{kind:'completed'}});await f.ctx.flush();}).finally(()=>{agent.status='idle';});};agent.whenIdle=()=>work;agent.cancel=()=>{};
   f.ctx.typertGateway.invoke=async request=>{const [,name,args]=/^\/([^ ]+)\s+(.*)$/u.exec(request.args.line),commandId='command-'+events.length;append('command/run',{commandId,name,args,source:{kind:'user'}});const result=await commands.get(name).handler({agent,rawInput:args,commandId,signal:request.signal});append('command/done',{commandId,result});return{commandId,result};};
-  return{...f,agent,events,counts,guards,canonical:async args=>{turn++;append('turn/start',{turn});const result=await canonical(args,turn);append('turn/end',{turn,reason:{kind:'completed'}});await f.ctx.flush();return result;},setFact:(id,revision)=>{activeReceiptId=id;factRevision=revision;},pending:id=>{pendingCandidateId=id;},setDispatchArgs:value=>{dispatchArgs=value;},setAccept:value=>{accept=value;}};
+  return{...f,agent,events,counts,guards,canonical:async(args,preceding=[])=>{turn++;append('turn/start',{turn});const result=await canonical(args,turn,preceding);append('turn/end',{turn,reason:{kind:'completed'}});await f.ctx.flush();return result;},setFact:(id,revision)=>{activeReceiptId=id;factRevision=revision;},pending:id=>{pendingCandidateId=id;},setDispatchArgs:value=>{dispatchArgs=value;},setAccept:value=>{accept=value;}};
 }
+
+test('ordinary last-in-batch presentation preserves canonical provenance, same-fact replay and state transfer',async t=>{
+  const f=await revisionFixture(t),first=await f.canonical({factReceiptId:'fact-1'},[{id:'lookup-1',name:'lookup'}]);
+  const record=(await f.host.narratives({sessionId:'story'})).records[0],assistant=f.events.find(event=>event.type==='assistant/message'),presentCall=f.events.find(event=>event.type==='tool/call'&&event.data.name==='rp_present');
+  assert.equal(record.ref.callSeq,presentCall.seq);assert.equal(record.ref.assistantMessageId,assistant.data.message.id);assert.equal(record.factReceiptId,'fact-1');
+  const contextKey=JSON.stringify(['story',assistant.data.message.id,presentCall.data.callId]),replayed=await f.host.present({sessionId:'story',agent:f.agent,contextKey,factReceiptId:'fact-1'});
+  assert.equal(replayed.id,first.id);assert.equal(f.counts.gm,1);assert.equal(f.calls.length,2);
+  const state=await f.host.exportState({sessionIds:['story']});assert.equal(state.payload.receipts[0].id,first.id);
+  const preflight=await f.host.preflightRestore({sessionIds:['story'],state});assert.equal(preflight.supported,true);
+});
 
 test('owner prose regeneration accepts a new canonical result, preserves old bytes and replays before stale ref checks',async t=>{
   const f=await revisionFixture(t),first=await f.canonical({factReceiptId:'fact-1'}),before=structuredClone(f.events),ref=(await f.host.narratives({sessionId:'story'})).records[0].ref;
@@ -216,6 +252,127 @@ test('owner prose regeneration accepts a new canonical result, preserves old byt
   const size=f.events.length;assert.deepEqual(await f.host.regenerateProse(request),result);assert.equal(f.events.length,size);
   await assert.rejects(f.host.regenerateProse({...request,instruction:'Changed.'}),{code:'OPERATION_ID_CONFLICT'});
   await assert.rejects(f.host.regenerateProse({...request,operationId:'new-op'}),{code:'NARRATIVE_CONFLICT'});assert.equal(f.guards.size,0);
+});
+
+async function waitOperation(host,operationId){for(let index=0;index<200;index++){const {operation}=await host.operation({sessionId:'story',operationId});if(['complete','failed','cancelled','interrupted'].includes(operation.status))return operation;await new Promise(resolve=>setTimeout(resolve,5));}throw Error('Owner operation did not settle');}
+
+test('durable prose continues after its HTTP reader aborts and same-ID replay never re-enters native or factual work',async t=>{
+  let entered,release;const started=new Promise(resolve=>{entered=resolve;}),hold=new Promise(resolve=>{release=resolve;});
+  const f=await revisionFixture(t,{stages:[{commit:true},'Original prose.',async()=>{entered();await hold;return'Durable new prose.';} ]});await f.canonical({factReceiptId:'fact-1'});
+  const basedOn=(await f.host.narratives({sessionId:'story'})).records[0].ref,request={sessionId:'story',operationId:'durable-prose',kind:'regenerateProse',input:{basedOn,instruction:'Shorter.'}},reader=new AbortController();
+  const accepted=await f.host.submitOperation(request,reader.signal);assert.equal(accepted[operationAccepted],true);assert.equal(accepted.operation.status,'accepted');await started;reader.abort();assert.equal(f.calls.at(-1).signal.aborted,false);
+  const replay=await f.host.submitOperation(request);assert.equal(replay[operationAccepted],undefined);assert.equal(replay.operation.operationId,'durable-prose');release();
+  const complete=await waitOperation(f.host,'durable-prose');assert.equal(complete.status,'complete');assert.equal((await f.host.storyHistory({sessionId:'story'})).records.at(-1).text,'Durable new prose.');assert.deepEqual(f.counts,{gm:1,prepare:1,main:1});assert.equal(f.calls.length,3);
+  const size=f.events.length;assert.equal((await f.host.submitOperation(request)).operation.status,'complete');assert.equal(f.events.length,size);await assert.rejects(f.host.submitOperation({...request,input:{...request.input,instruction:'Changed'}}),{code:'OPERATION_ID_CONFLICT'});
+});
+
+test('durable presentFact accepts once before the writer, preserves owner authorization and never re-resolves facts on ACK replay',async t=>{
+  let entered,release;const started=new Promise(resolve=>{entered=resolve;}),hold=new Promise(resolve=>{release=resolve;});
+  const f=await revisionFixture(t,{stages:[{commit:true},async()=>{entered();await hold;return'First durable fact prose.';} ]}),request={sessionId:'story',operationId:'fact-body',kind:'presentFact',input:{factReceiptId:'fact-1'}},reader=new AbortController();
+  await assert.rejects(f.host.submitOperation({...request,sessionId:'denied'}),{code:'FORBIDDEN'});await f.host.submitOperation(request,reader.signal);await started;reader.abort();await Promise.all([f.host.submitOperation(request),f.host.submitOperation(request)]);release();
+  assert.equal((await waitOperation(f.host,request.operationId)).status,'complete');assert.deepEqual(f.counts,{gm:1,prepare:1,main:1});assert.equal(f.calls.length,2);assert.equal((await f.host.operations({sessionId:'code'})).operations.length,0);
+});
+
+test('content capture drains a durable operation admitted just before the transfer gate closes',async t=>{
+  let entered,release;const started=new Promise(resolve=>{entered=resolve;}),hold=new Promise(resolve=>{release=resolve;});
+  const f=await revisionFixture(t,{stages:[{commit:true},'Original prose.',async()=>{entered();await hold;return'Drained durable prose.';} ]});await f.canonical({factReceiptId:'fact-1'});const basedOn=(await f.host.narratives({sessionId:'story'})).records[0].ref;
+  await f.host.submitOperation({sessionId:'story',operationId:'capture',kind:'regenerateProse',input:{basedOn}});let captured=false;const capture=f.host.exportState({sessionIds:['story']}).then(value=>{captured=true;return value});await started;await new Promise(resolve=>setTimeout(resolve,5));assert.equal(captured,false);release();const exported=await capture;
+  assert.equal(exported.payload.receipts.some(receipt=>receipt.text==='Drained durable prose.'),true);assert.equal((await waitOperation(f.host,'capture')).status,'complete');
+});
+
+test('durable candidate and adoption survive caller loss and replay the exact expected draft version without another canonical replacement',async t=>{
+  const f=await revisionFixture(t);await f.canonical({factReceiptId:'fact-1'});const basedOn=(await f.host.narratives({sessionId:'story'})).records[0].ref;
+  await f.host.submitOperation({sessionId:'story',operationId:'candidate',kind:'createDraft',input:{basedOn,kind:'manual',text:'Owner candidate.'}});
+  const draftOperation=await waitOperation(f.host,'candidate');assert.equal(draftOperation.status,'complete');const draft=draftOperation.result;
+  const adoption={sessionId:'story',operationId:'adoption',kind:'adoptDraft',input:{draftId:draft.id,expectedNarrative:basedOn,expectedDraftVersion:draft.version}};
+  await f.host.submitOperation(adoption);const adopted=await waitOperation(f.host,'adoption');assert.equal(adopted.status,'complete');assert.equal(adopted.result.narrative.text,'Owner candidate.');
+  const size=f.events.length;assert.equal((await f.host.submitOperation(adoption)).operation.status,'complete');assert.equal(f.events.length,size);assert.equal(f.calls.length,2);assert.equal(f.counts.main,0);
+  await f.host.submitOperation({...adoption,operationId:'stale-version',input:{...adoption.input,expectedDraftVersion:draft.version+1}});assert.equal((await waitOperation(f.host,'stale-version')).error.code,'DRAFT_VERSION_CONFLICT');
+});
+
+test('durable adoption waits for the native Session checkpoint and a late cancellation preserves the adopted result',async t=>{
+  const f=await revisionFixture(t);
+  await f.canonical({factReceiptId:'fact-1'});
+  const basedOn=(await f.host.narratives({sessionId:'story'})).records[0].ref;
+  const draft=await f.host.createDraft({sessionId:'story',basedOn,kind:'manual',text:'Adoption survives the disk checkpoint.'});
+  const request={sessionId:'story',operationId:'adopt-sync',kind:'adoptDraft',input:{draftId:draft.id,expectedNarrative:basedOn,expectedDraftVersion:draft.version}};
+  const entered=Promise.withResolvers(),release=Promise.withResolvers();
+  f.ctx.sessions.flush=async session=>{
+    entered.resolve();
+    assert.equal(session,f.agent.session);
+    assert.ok(session.snapshotEvents().some(event=>event.type==='tool/result'&&event.surfaceOp?.op==='replace'));
+    await release.promise;
+  };
+  await f.host.submitOperation(request);
+  try {
+    await entered.promise;
+    assert.equal((await f.host.operation(request)).operation.status,'running');
+    assert.equal((await f.host.cancelOperation(request)).operation.status,'cancelling');
+  } finally { release.resolve(); }
+  const operation=await waitOperation(f.host,request.operationId);
+  assert.equal(operation.status,'complete');
+  assert.equal(operation.result.narrative.text,draft.text);
+  assert.equal(f.events.filter(event=>event.type==='tool/result'&&event.surfaceOp?.op==='replace').length,1);
+});
+
+test('explicit durable retry cancellation aborts its exact writer and leaves frozen input and the following native operation intact',async t=>{
+  let entered,release;const started=new Promise(resolve=>{entered=resolve;}),hold=new Promise(resolve=>{release=resolve;});
+  const f=await revisionFixture(t,{stages:[{commit:true},new Error('initial writer failed'),async()=>{entered();await hold;return'Cancelled retry';},'Recovered prose.']});
+  await f.host.presentFact({sessionId:'story',factReceiptId:'fact-1',operationId:'initial'});const presentationId=(await f.host.presentationSummaries({sessionId:'story'})).presentations[0].presentationId;
+  const request={sessionId:'story',operationId:'retry',kind:'retryPresentation',input:{presentationId}};await f.host.submitOperation(request);await started;
+  assert.equal((await f.host.cancelOperation(request)).operation.status,'cancelling');assert.equal(f.calls.at(-1).signal.aborted,true);release();const cancelled=await waitOperation(f.host,'retry');assert.equal(cancelled.status,'cancelled');await f.agent.whenIdle();assert.equal(f.guards.size,0);assert.deepEqual((await f.host.narratives({sessionId:'story'})).records,[]);
+  const next={...request,operationId:'next-retry'};await f.host.submitOperation(next);assert.equal((await waitOperation(f.host,'next-retry')).status,'complete');const signal=f.calls.at(-1).signal;await f.host.cancelOperation(request);assert.equal(signal.aborted,false);assert.deepEqual(f.counts,{gm:1,prepare:1,main:3});assert.equal(f.calls.length,4);
+});
+
+test('durable writer candidate cancellation fails only the candidate and keeps the accepted story unchanged',async t=>{
+  let entered,release;const started=new Promise(resolve=>{entered=resolve;}),hold=new Promise(resolve=>{release=resolve;});
+  const f=await revisionFixture(t,{stages:[{commit:true},'Original prose.',async()=>{entered();await hold;return'Cancelled candidate';}]});await f.canonical({factReceiptId:'fact-1'});const basedOn=(await f.host.narratives({sessionId:'story'})).records[0].ref;
+  const request={sessionId:'story',operationId:'writer-candidate',kind:'createDraft',input:{basedOn,instruction:'Different wording'}};await f.host.submitOperation(request);await started;await f.host.cancelOperation(request);assert.equal(f.calls.at(-1).signal.aborted,true);release();assert.equal((await waitOperation(f.host,request.operationId)).status,'cancelled');assert.equal((await f.host.drafts({sessionId:'story'})).drafts[0].status,'failed');assert.equal((await f.host.narratives({sessionId:'story'})).records[0].text,'Original prose.');assert.deepEqual(f.counts,{gm:1,prepare:1,main:0});
+});
+
+test('a concurrent manual edit cannot be mistaken for a completed durable writer candidate',async t=>{
+  let entered,release;const started=new Promise(resolve=>{entered=resolve;}),hold=new Promise(resolve=>{release=resolve;});
+  const f=await revisionFixture(t,{stages:[{commit:true},'Original prose.',async()=>{entered();await hold;return'Obsolete writer words';}]});await f.canonical({factReceiptId:'fact-1'});const basedOn=(await f.host.narratives({sessionId:'story'})).records[0].ref;
+  await f.host.submitOperation({sessionId:'story',operationId:'edited-candidate',kind:'createDraft',input:{basedOn}});await started;const draft=(await f.host.drafts({sessionId:'story'})).drafts[0];await f.host.editDraft({sessionId:'story',draftId:draft.id,text:'Saved owner words.',expectedDraftVersion:draft.version});release();const operation=await waitOperation(f.host,'edited-candidate');
+  assert.equal(operation.status,'failed');assert.equal(operation.error.code,'DRAFT_CONFLICT');assert.equal((await f.host.drafts({sessionId:'story'})).drafts[0].text,'Saved owner words.');
+});
+
+test('host restart confirms actual canonical prose or interrupts unconfirmed work without redispatch',async t=>{
+  const f=await revisionFixture(t);await f.canonical({factReceiptId:'fact-1'});const basedOn=(await f.host.narratives({sessionId:'story'})).records[0].ref,request={sessionId:'story',operationId:'restart-canonical',kind:'regenerateProse',input:{basedOn}};
+  await f.host.submitOperation(request);assert.equal((await waitOperation(f.host,request.operationId)).status,'complete');await f.host.close();
+  const ledger=await createOperationStore({directory:f.directory});await ledger.update(request,()=>({status:'running',result:undefined}));await ledger.accept({...request,operationId:'not-dispatched'});
+  const size=f.events.length,count=f.calls.length,restarted=await module.createRpLastStepHost(f.ctx,{directory:f.directory,skillText:'Bundled migration instructions.',skillReference:'Reference'});t.after(()=>restarted.close());
+  assert.equal((await restarted.operation(request)).operation.status,'complete');assert.equal((await restarted.operation({...request,operationId:'not-dispatched'})).operation.status,'interrupted');assert.equal((await restarted.submitOperation(request)).operation.status,'complete');assert.equal(f.events.length,size);assert.equal(f.calls.length,count);
+});
+
+test('cold recovery releases a verified interrupted writer for explicit retry while preserving frozen factual input',async t=>{
+  const f=await revisionFixture(t,{stages:[{commit:true},new Error('interrupted writer'),'Recovered after cold start.']});await f.host.presentFact({sessionId:'story',factReceiptId:'fact-1',operationId:'before-restart'});
+  const original=(await f.host.presentationSummaries({sessionId:'story'})).presentations.find(value=>value.status==='failed'),archive=await createReceiptStore({directory:join(f.directory,'presentations')}),frozen=await archive.get(original.presentationId);await archive.update(frozen.id,{status:'rendering'});await f.host.close();
+  const before=f.events.length,count=f.calls.length,restarted=await module.createRpLastStepHost(f.ctx,{directory:f.directory,skillText:'Migration skill',skillReference:'Reference'});t.after(()=>restarted.close());
+  const recovered=await archive.get(frozen.id);assert.equal(recovered.status,'failed');assert.equal(recovered.errorCode,'HOST_INTERRUPTED');assert.equal(f.events.length,before);assert.equal(f.calls.length,count);
+  for(const field of ['packet','compiled','contextPreparation','storySnapshot','factReceiptId'])assert.deepEqual(recovered[field],frozen[field]);
+  const operationId='explicit-cold-retry';await restarted.submitOperation({sessionId:'story',operationId,kind:'retryPresentation',input:{presentationId:frozen.id}});assert.equal((await waitOperation(restarted,operationId)).status,'complete');assert.equal(f.counts.gm,1);assert.equal(f.counts.prepare,1);
+});
+
+test('cold recovery commits actually accepted rendered prose without marking it failed or issuing another model call',async t=>{
+  const f=await revisionFixture(t),accepted=await f.canonical({factReceiptId:'fact-1'}),archive=await createReceiptStore({directory:join(f.directory,'presentations')});await archive.update(accepted.id,{status:'rendered'});await f.host.close();const before=structuredClone(f.events),count=f.calls.length;
+  const restarted=await module.createRpLastStepHost(f.ctx,{directory:f.directory,skillText:'Migration skill',skillReference:'Reference'});t.after(()=>restarted.close());assert.equal((await archive.get(accepted.id)).status,'complete');assert.deepEqual(f.events,before);assert.equal(f.calls.length,count);assert.equal((await restarted.narratives({sessionId:'story'})).records[0].ref.presentationId,accepted.id);
+});
+
+for(const kind of ['createDraft','adoptDraft','retryPresentation'])test(`restart reconciles a completed ${kind} checkpoint without repeating its writer or canonical write`,async t=>{
+  const f=await revisionFixture(t,{stages:kind==='retryPresentation'?[{commit:true},new Error('writer failed'),'Recovered prose.']:undefined});
+  let input;
+  if(kind==='retryPresentation'){
+    await f.host.presentFact({sessionId:'story',factReceiptId:'fact-1',operationId:'initial-recovery'});input={presentationId:(await f.host.presentationSummaries({sessionId:'story'})).presentations[0].presentationId};
+  }else{
+    await f.canonical({factReceiptId:'fact-1'});const basedOn=(await f.host.narratives({sessionId:'story'})).records[0].ref;
+    if(kind==='createDraft')input={basedOn,instruction:'Another wording.'};
+    else{const draft=await f.host.createDraft({sessionId:'story',basedOn,kind:'manual',text:'Adopted before restart.'});input={draftId:draft.id,expectedNarrative:basedOn,expectedDraftVersion:draft.version};}
+  }
+  const request={sessionId:'story',operationId:'checkpoint',kind,input};await f.host.submitOperation(request);const original=await waitOperation(f.host,request.operationId);assert.equal(original.status,'complete');if(kind==='createDraft')await f.host.editDraft({sessionId:'story',draftId:original.result.id,text:'Later saved manual words.',expectedDraftVersion:original.result.version});await f.host.close();
+  const ledger=await createOperationStore({directory:f.directory});await ledger.update(request,()=>({status:'running',result:undefined}));const count=f.calls.length,size=f.events.length;
+  const restarted=await module.createRpLastStepHost(f.ctx,{directory:f.directory,skillText:'Bundled migration instructions.',skillReference:'Reference'});t.after(()=>restarted.close());const recovered=(await restarted.operation(request)).operation;
+  assert.equal(recovered.status,'complete');if(kind!=='retryPresentation')assert.deepEqual(recovered.result,original.result);assert.equal(f.calls.length,count);assert.equal(f.events.length,size);
 });
 
 test('owner dispatch cannot call wrong tools or IDs and requires genuine canonical acceptance',async t=>{
@@ -236,6 +393,58 @@ test('cancelling owner regeneration aborts its writer and releases the dispatch 
   const f=await revisionFixture(t,{stages:[{commit:true},'Original prose.',async()=>{entered();await hold;return'Cancelled new prose.';}]}),first=await f.canonical({factReceiptId:'fact-1'}),basedOn=(await f.host.narratives({sessionId:'story'})).records[0].ref,controller=new AbortController();
   const pending=f.host.regenerateProse({sessionId:'story',basedOn,operationId:'cancelled',signal:controller.signal});await started;controller.abort();release();
   assert.equal((await pending).status,'interrupted');await f.agent.whenIdle();assert.equal(f.guards.size,0);assert.equal((await f.host.storyHistory({sessionId:'story'})).records[0].ref.presentationId,first.id);assert.equal((await f.host.narratives({sessionId:'story'})).records.length,1);
+});
+
+test('known Context and Database preparation failures reach rp_present and receipts without starting assembly or writer',async t=>{
+  for(const [name,code] of [['ContextError','INPUT_BUDGET'],['ContextError','MAX_STEPS'],['DatabaseError','ENTRY_NOT_FOUND'],['DatabaseError','RETRIEVAL_PROVIDER_ERROR']]){
+    const f=await revisionFixture(t),raw=Object.assign(new Error('SECRET provider credential /private/path'),{name,code,status:409});
+    f.services.rpContext.prepare=async()=>{f.counts.prepare++;throw raw;};
+    await assert.rejects(f.canonical({factReceiptId:'fact-1'}),error=>{
+      assert.ok(error instanceof PresetError);assert.equal(error.code,code);assert.equal(error.status,409);
+      assert.match(error.message,new RegExp(`\\[${code}\\] rp-context\\.prepare`));
+      assert.doesNotMatch(error.message,/SECRET|credential|private/u);return true;
+    });
+    assert.equal(f.calls.length,0);assert.deepEqual(f.counts,{gm:1,prepare:1,main:0});
+    const receipt=(await f.host.state('story')).presentations[0];
+    assert.equal(receipt.status,'failed');assert.equal(receipt.errorCode,code);assert.equal(receipt.errorStage,'rp-context.prepare');
+    assert.equal((await f.host.presentationSummaries({sessionId:'story'})).presentations[0].errorCode,code);
+    assert.equal(f.presentations.at(-1).stageId,'rp-context.prepare');assert.equal(f.presentations.at(-1).code,code);
+    assert.equal((await f.host.material({sessionId:'story',presentationId:receipt.id})).compiled,null);
+    assert.doesNotMatch(JSON.stringify([receipt,f.presentations]),/SECRET|credential|private/u);
+  }
+});
+
+test('unknown preparation and provider errors keep the generic presentation failure and no raw details',async t=>{
+  for(const raw of [new Error('SECRET provider credential'),Object.assign(new Error('SECRET typed payload'),{name:'ContextError',code:'SECRET_CODE'}),Object.assign(new Error('SECRET forged code'),{code:'INPUT_BUDGET'}),Object.assign(new Error('SECRET'),{name:'toString',code:'INPUT_BUDGET'})]){
+    const f=await revisionFixture(t);f.services.rpContext.prepare=async()=>{throw raw;};
+    await assert.rejects(f.canonical({factReceiptId:'fact-1'}),{code:'PRESENTATION_FAILED',message:'The presentation attempt failed'});
+    assert.equal(f.calls.length,0);const receipt=(await f.host.state('story')).presentations[0];
+    assert.equal(receipt.errorCode,'PRESENTATION_FAILED');assert.equal(receipt.errorStage,undefined);assert.doesNotMatch(JSON.stringify(receipt),/SECRET/u);
+  }
+});
+
+test('Context cancellation remains cancellation before typed preparation failure normalization',async t=>{
+  for(const raw of [new DOMException('SECRET cancellation reason','AbortError'),Object.assign(new Error('SECRET cancellation reason'),{name:'ContextError',code:'CANCELLED',status:499})]){
+    const f=await revisionFixture(t);f.services.rpContext.prepare=async()=>{throw raw;};
+    await assert.rejects(f.canonical({factReceiptId:'fact-1'}),{name:'AbortError'});
+    const receipt=(await f.host.state('story')).presentations[0];
+    assert.equal(receipt.status,'cancelled');assert.equal(receipt.errorCode,'PRESENTATION_CANCELLED');assert.equal(f.calls.length,0);
+  }
+});
+
+test('owner presentFact resumes an ordinary committed round after preparation failed before freezing',async t=>{
+  const f=await revisionFixture(t),prepare=f.services.rpContext.prepare;
+  f.services.rpContext.prepare=async()=>{f.counts.prepare++;throw Object.assign(new Error('SECRET input details'),{name:'ContextError',code:'INPUT_BUDGET',status:409});};
+  await assert.rejects(f.canonical({factReceiptId:'fact-1'}),{code:'INPUT_BUDGET'});
+  const failed=(await f.host.presentationSummaries({sessionId:'story'})).presentations[0],before=structuredClone(f.events);
+  assert.equal(failed.canRetry,false);assert.equal(failed.retryBlockCode,'REWRITE_UNAVAILABLE');assert.equal(failed.factReceiptId,'fact-1');
+  f.services.rpContext.prepare=prepare;
+  const recovered=await f.host.presentFact({sessionId:'story',factReceiptId:'fact-1',operationId:'recover-committed-fact'});
+  assert.equal(recovered.status,'complete');assert.deepEqual(f.events.slice(0,before.length),before);
+  assert.deepEqual(f.counts,{gm:2,prepare:2,main:1});assert.equal(f.calls.length,2);
+  const args=f.events.filter(event=>event.type==='tool/call').map(event=>JSON.parse(event.data.arguments));
+  assert.deepEqual(args,[{factReceiptId:'fact-1'},{factReceiptId:'fact-1'}]);
+  assert.equal((await f.host.storyHistory({sessionId:'story'})).records[0].factReceiptId,'fact-1');
 });
 
 test('presentFact uses the selected receipt and same-fact frozen failure; superseded failures cannot retry',async t=>{
@@ -414,9 +623,10 @@ test('regeneration with a persisted owner followup preserves player action throu
   const source=await revisionFixture(t);source.agent.session.append('user/message',{id:'player-action',role:'user',source:{kind:'user'},content:[{type:'text',text:'Try the gate'}]},{surfaceOp:'append'});
   await source.canonical({factReceiptId:'fact-1'});const original=(await source.host.narratives({sessionId:'story'})).records[0];assert.equal(original.action,'Try the gate');
   const request={sessionId:'story',basedOn:original.ref,operationId:'player-action-proof'},result=await source.host.regenerateProse(request);
-  assert.equal(result.status,'complete');assert.equal(source.events.some(event=>event.type==='user/message'&&event.data.source.kind==='user'&&event.data.content[0].text.includes('rp_present(')),true);
+  assert.equal(result.status,'complete');assert.equal(source.events.some(event=>event.type==='user/message'&&event.data.source.kind==='rp-last-step-owner'&&event.data.source.operation==='regenerateProse'&&event.data.source.operationId===request.operationId&&event.data.content[0].text.includes('rp_present(')),true);
   const canonical=(await source.host.narratives({sessionId:'story'})).records.at(-1),effective=(await source.host.storyHistory({sessionId:'story'})).records.at(-1),record=source.events.find(event=>event.data?.meta?.rpLastStep?.record.id===result.presentationId).data.meta.rpLastStep.record;
   assert.deepEqual({canonicalAction:canonical.action,effectiveAction:effective.action,metadataAction:record.playerAction},{canonicalAction:'Try the gate',effectiveAction:'Try the gate',metadataAction:'Try the gate'});
+  assert.deepEqual(canonical.actionSource,original.actionSource);assert.deepEqual(canonical.ownerOperation,record.ownerOperation);
   const eventCount=source.events.length;assert.deepEqual(await source.host.regenerateProse(request),result);assert.equal(source.events.length,eventCount);
   const state=await source.host.exportState({sessionIds:['story']}),saved=state.payload.receipts.find(item=>item.id===result.presentationId);assert.equal(saved.playerAction,'Try the gate');
   const destination=await revisionFixture(t);destination.events.push(...structuredClone(source.events));await destination.host.restoreState({sessionIds:['story'],state,restoreId:'action-transfer',expectedRevision:(await destination.host.contentRevision()).revision});

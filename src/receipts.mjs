@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { PresetError } from './core.mjs';
 import { resolveModelConfig } from './models.mjs';
@@ -25,6 +25,10 @@ export function publicReceipt(value) {
     if (value[key] !== undefined) result[key] = clone(value[key]);
   }
   result.text = typeof value.text === 'string' ? value.text : '';
+  if (typeof value.errorCode === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/u.test(value.errorCode)) result.errorCode = value.errorCode;
+  if (value.errorStage === 'rp-context.prepare') result.errorStage = value.errorStage;
+  const warnings = value.compiled?.diagnostics?.filter(item => item.severity === 'warning');
+  if (warnings?.length) result.warnings = clone(warnings);
   if(typeof value.playerAction==='string')result.playerAction=value.playerAction;
   if (typeof value.factReceiptId === 'string') result.factReceiptId = value.factReceiptId;
   if(validNarrativeVersion(value.narrativeVersion))result.narrativeVersion=clone(value.narrativeVersion);
@@ -133,6 +137,10 @@ export async function createReceiptStore({ directory } = {}) {
       }));
     },
     async list(sessionId) { return serial(async () => clone(await list(sessionId))); },
+    async pending() { return serial(async()=>{
+      const values=[];for(const entry of await readdir(records,{withFileTypes:true}))if(entry.isFile()&&entry.name.endsWith('.json')&&UUID.test(entry.name.slice(0,-5))){const value=await get(entry.name.slice(0,-5));if(!['complete','failed','cancelled'].includes(value.status))values.push(value);}
+      return clone(values);
+    }); },
     async findByContextKey(sessionId, contextKey) {
       return serial(async () => clone((await list(sessionId)).find((value) => value.contextKey === contextKey) ?? null));
     },

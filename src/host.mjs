@@ -4,12 +4,13 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import { PresetError, compileProfile, createProfile, emptyOverlay, importSillyTavern } from './core.mjs';
 import { createPresetStore } from './store.mjs';
 import { createReceiptStore, publicReceipt,publicStorySnapshot } from './receipts.mjs';
 import { createModelCaller, resolveModelConfig } from './models.mjs';
 import { createPresenter } from './presenter.mjs';
+import { contextPreparationError } from './context-errors.mjs';
 import { registerRpLastStepAgent, requireNativeTools, usesNativeTools } from './agent.mjs';
 import { createRpLastStepRoutes } from './routes.mjs';
 import { activePresentationContexts,retryEligibility } from './retry.mjs';
@@ -18,11 +19,12 @@ import {projectStoryHistory,validFactProjection} from './story-history.mjs';
 import {createDraftStore} from './drafts.mjs';
 import {createOwnerOperations} from './adoption.mjs';
 import {createOwnerState} from './owner-state.mjs';
+import {createDurableOperations} from './operations.mjs';
 import {withSessionLineage} from './lineage.mjs';
 import {readOwnedState,selectState,preflightState,validateCanonicalState,mergeState,stateFingerprint} from './transfer.mjs';
 
 export const name = 'rp-last-step';
-export const inject = ['connection', 'typertGateway', 'agents', 'llm', 'tools', 'systemPrompt'];
+export const inject = ['connection', 'typertGateway', 'agents', 'llm', 'tools', 'systemPrompt', 'sessions'];
 const skillName = 'adapting-sillytavern-rp-presets';
 const stages = ['migrate', 'assemble', 'render'];
 const routeFields = ['provider', 'model', 'reasoningEffort', 'maxTokens'];
@@ -95,6 +97,7 @@ export async function createRpLastStepHost(ctx, options = {}) {
   if (typeof skillText !== 'string' || typeof skillReference !== 'string') throw new TypeError('skillText and skillReference must be strings');
   const skill = skillBody(skillText);
   let stopped = false;
+  let closeJob;
   let loopStudio;
   let agentAdapter;
   const bindings = new Map();
@@ -107,8 +110,10 @@ export async function createRpLastStepHost(ctx, options = {}) {
   const pendingCalls = new Map();
   const presentations = new Map();
   const revisionScopes=new Map();
+  const ownerRequests=new Map();
   const turns = new Map();
-  const workScope=new AsyncLocalStorage(),ownerJobs=new Set(),canonicalJobs=new Set(),gateWaiters=new Set(),drainingAgents=new Map(),transferSessions=new Set();
+  const workScope=new AsyncLocalStorage(),operationScope=new AsyncLocalStorage(),ownerJobs=new Set(),canonicalJobs=new Set(),gateWaiters=new Set(),drainingAgents=new Map(),transferSessions=new Set();
+  let durableOperations;
   let transferPhase='open',exclusiveQueue=Promise.resolve();
 
   function active() { if (stopped) throw new PresetError('UNAVAILABLE', 'RP presentation has been unloaded', 503); }
@@ -197,6 +202,25 @@ export async function createRpLastStepHost(ctx, options = {}) {
     const view=await query.observeSession(id);try{return await withSessionLineage(ctx,{header:copy(view.header),events:copy(view.events),inheritedEventCount:view.inheritedEventCount},signal,lineages);}finally{view[Symbol.dispose]();}
   }
   async function narrativeEvents(id,agent,signal,lineages){return(await canonicalSession(id,agent,signal,lineages)).events;}
+  // Ledger recovery already has the owning session ID and exact result evidence.
+  // It can read the native prefix before RP GM and its lineage service activate.
+  async function operationEvents(id){
+    const live=ctx.agents.get(id);
+    if(live?.session.snapshotEvents)return live.session.snapshotEvents();
+    const query=ctx.get?.('sessionQuery')??ctx.sessionQuery;
+    if(!query?.observeSession)throw new PresetError('NARRATIVE_UNAVAILABLE','The canonical session log is unavailable',503);
+    const view=await query.observeSession(id,{projectionMode:'none'});
+    try{
+      if(view.header.id!==id)throw new PresetError('SESSION_NOT_FOUND','Session is unavailable',404);
+      return copy(view.events);
+    }finally{view[Symbol.dispose]();}
+  }
+  async function flushOperationSession(id){
+    const live=ctx.agents.get(id);
+    if(!live)return;
+    try{await ctx.sessions.flush(live.session);}
+    catch{throw new PresetError('SESSION_CHECKPOINT_FAILED','The canonical result could not be confirmed on disk',503);}
+  }
   async function descendsFrom(child,ancestor,signal){
     const seen=new Set([child.header.id]);
     while(child.parentSession){
@@ -288,6 +312,10 @@ export async function createRpLastStepHost(ctx, options = {}) {
     notify(event.sessionId, { ...event, type: 'stage' });
   }
   const makePresenter = () => createPresenter({ store, receipts, callModel, resolveModels, publish, skillText: skill.content, skillReference,
+    readProseReference:input=>{
+      const references=ctx.get?.('rpReferences');
+      return references?.apiVersion===1?references.prose(input):null;
+    },
     validateRetry:({sessionId,receipt,signal})=>assertRetryFactCurrent(sessionId,receipt,ctx.agents.get(sessionId),signal),
     activeContexts:({sessionId})=>{
       const session=ctx.agents.get(sessionId)?.session;
@@ -296,7 +324,8 @@ export async function createRpLastStepHost(ctx, options = {}) {
     prepareContext:async input=>{
       const context=ctx.get?.('rpContext');
       if(!context)return null;
-      return context.prepare({...input,agent:ctx.agents.get(input.sessionId)});
+      try{return await context.prepare({...input,agent:ctx.agents.get(input.sessionId)});}
+      catch(error){throw contextPreparationError(error,input.signal);}
     },
     presentationOutcome:input=>ctx.get?.('rpContext')?.presentationOutcome?.(input),
     ...(options.maxAssemblySteps === undefined ? {} : { maxAssemblySteps: options.maxAssemblySteps }),
@@ -393,13 +422,14 @@ export async function createRpLastStepHost(ctx, options = {}) {
     const operationKind=kind==='presentFact'?'present-fact':'regenerate-prose',{operationId,...identity}=request;
     return freeze({...request,ownerOperation:{schemaVersion:1,kind:operationKind,operationId,requestHash:createHash('sha256').update(JSON.stringify(ordered({schemaVersion:1,kind:operationKind,...identity}))).digest('hex')}});
   }
-  async function ownerReplay({sessionId:id,request},signal){
+  async function ownerReplay({sessionId:id,request},signal,recovering=false){
     const records=await receipts.list(id),matches=records.filter(record=>record.ownerOperation?.operationId===request.operationId);
     if(matches.some(record=>record.ownerOperation.requestHash!==request.ownerOperation.requestHash))throw new PresetError('OPERATION_ID_CONFLICT','The operation ID identifies a different owner request',409);
     if(!matches.length)return null;
-    const events=await narrativeEvents(id,undefined,signal),canonical=readNarratives(id,events);
+    const events=recovering?await operationEvents(id):await narrativeEvents(id,undefined,signal),canonical=readNarratives(id,events);
     const accepted=canonical.findLast(record=>matches.some(receipt=>receipt.id===record.ref.presentationId&&isDeepStrictEqual(events.find(event=>event.seq===record.ref.baseResultSeq)?.data.meta.rpLastStep.record,{...publicReceipt(receipt),status:'complete'})));
     if(!accepted)return null;
+    await flushOperationSession(id);
     await presenter.commit({sessionId:id,presentationId:accepted.ref.presentationId,seq:accepted.ref.baseResultSeq});
     return{status:'complete',presentationId:accepted.ref.presentationId};
   }
@@ -429,10 +459,11 @@ export async function createRpLastStepHost(ctx, options = {}) {
   }
   const ownerOperations=createOwnerOperations(ctx,{
     replay:input=>ownerReplay(input,input.signal),
+    enterRequest:({agent,requestId})=>{ownerRequests.set(agent,requestId);return()=>{if(ownerRequests.get(agent)===requestId)ownerRequests.delete(agent);};},
     enterScope:({kind,request,agent,turn,prepared,requestId,signal})=>{const scope=Object.freeze({kind,request,turn,prepared,requestId,signal});revisionScopes.set(agent,scope);return()=>{if(revisionScopes.get(agent)===scope)revisionScopes.delete(agent);};},
     prepare:async({kind,request,agent,signal})=>{
       signal.throwIfAborted();if(ctx.agents.get(agent.id)!==agent||!service.isEnabled(agent.id))throw new PresetError('BINDING_NOT_FOUND','The native story binding is no longer available',409);
-      if(kind==='retry'){await retrySource(agent.id,request.presentationId,agent);return{};}
+      if(kind==='retry'){await retrySource(agent.id,request.presentationId,agent,signal);return{toolArgs:{rewriteOf:request.presentationId}};}
       if(kind==='presentFact'||kind==='regenerateProse')return revisionPreparation(kind,request,agent,signal);
       const draft=await draftStore.get({sessionId:agent.id,draftId:request.draftId});
       if(draft.version!==request.expectedDraftVersion||draft.status!=='ready')throw new PresetError('DRAFT_VERSION_CONFLICT','The previewed candidate changed before adoption; reload it',409);
@@ -451,6 +482,7 @@ export async function createRpLastStepHost(ctx, options = {}) {
         if(attempt&&!['complete','failed','cancelled'].includes(attempt.status))await presenter.fail({sessionId:agent.id,presentationId:attempt.id,error:new PresetError('TOOL_RESULT_REJECTED','The writer result was not canonically accepted',409)});
         throw new PresetError(attempt?.errorCode??'RETRY_DISPATCH_FAILED','The native request did not produce accepted prose',409);
       }
+      if(kind==='retry')await flushOperationSession(agent.id);
       await presenter.commit({sessionId:agent.id,presentationId:narrative.ref.presentationId,seq:narrative.ref.baseResultSeq});
       return{sourceEventSeq:narrative.ref.baseResultSeq};
     },
@@ -485,7 +517,7 @@ export async function createRpLastStepHost(ctx, options = {}) {
     }).catch(error=>{if(error?.name==='AbortError')return{status:'interrupted',errorCode:'PRESENTATION_CANCELLED'};throw error;});
   }
   const service = {
-    apiVersion:1,capabilities:Object.freeze({narrativeRevisions:1,sessionLineage:1}),
+    apiVersion:1,capabilities:Object.freeze({narrativeRevisions:1,sessionLineage:1,referenceGuidance:1}),
     isEnabled(id) {
       if (stopped) return false;
       const admitted = admissions.get(id);
@@ -518,6 +550,14 @@ export async function createRpLastStepHost(ctx, options = {}) {
       if (!stopped && ctx.agents.get(agent.session.id) === agent) admissions.set(agent.session.id, { agent, enabled: snapshot.enabled });
     },
     authorize: (id, signal) => run(signal, (combined) => readSession(id, combined).then(() => ({}))),
+    profileCatalog(_input = {}, signal) {
+      return run(signal, async () => {
+        const snapshot = await store.snapshot();
+        return { revision: snapshot.revision, profiles: snapshot.profiles.map(profile => ({
+          id: profile.id, name: profile.name, version: profile.version, status: profile.status, entryCount: profile.entries.length,
+        })).sort((left, right) => left.id.localeCompare(right.id)) };
+      });
+    },
     state(id, signal) {
       return run(signal, async (combined) => {
         await readSession(id, combined);
@@ -602,7 +642,10 @@ export async function createRpLastStepHost(ctx, options = {}) {
         if(!['writer','manual'].includes(captured.kind)||captured.text!==undefined&&(captured.kind!=='manual'||typeof captured.text!=='string'||!captured.text.trim()))throw new PresetError('INVALID_DRAFT','Provide a writer candidate or nonempty manual text');
         const events=await narrativeEvents(captured.sessionId,undefined,combined),current=requireLatestNarrative(captured.sessionId,events,captured.basedOn);
         const receipt=await frozenReceipt(captured.sessionId,captured.basedOn.presentationId,events);
-        let draft=await draftStore.create({sessionId:captured.sessionId,basedOn:captured.basedOn,...receipt.factReceiptId?{factReceiptId:receipt.factReceiptId}:{},kind:captured.kind,status:captured.kind==='manual'?'ready':'generating',text:captured.kind==='manual'?captured.text??current.text:''});
+        const operation=operationScope.getStore(),draftId=operation&&randomUUID();
+        if(operation)await operation.checkpoint({draftId,draftVersion:1});
+        combined.throwIfAborted();
+        let draft=await draftStore.create({sessionId:captured.sessionId,basedOn:captured.basedOn,...receipt.factReceiptId?{factReceiptId:receipt.factReceiptId}:{},kind:captured.kind,status:captured.kind==='manual'?'ready':'generating',text:captured.kind==='manual'?captured.text??current.text:''},draftId);
         if(captured.kind==='manual'){draftProgress({sessionId:captured.sessionId,draftId:draft.id,status:'ready'});return draft;}
         draftProgress({sessionId:captured.sessionId,draftId:draft.id,status:'generating'});
         try{
@@ -617,13 +660,20 @@ export async function createRpLastStepHost(ctx, options = {}) {
     adoptDraft(input,signal=input.signal){const captured=copy({sessionId:input.sessionId,draftId:input.draftId,expectedNarrative:input.expectedNarrative,expectedDraftVersion:input.expectedDraftVersion});return run(signal,async combined=>{
       if(!Number.isSafeInteger(captured.expectedDraftVersion)||captured.expectedDraftVersion<1)throw new PresetError('DRAFT_VERSION_CONFLICT','The previewed candidate version is required',409);
       await readSession(captured.sessionId,combined);
-      const dispatch=await ownerOperations.run({kind:'adopt',sessionId:captured.sessionId,request:captured,signal:combined});
+      const checkpoint=operationScope.getStore()?.checkpoint;
+      const dispatch=await ownerOperations.run({kind:'adopt',sessionId:captured.sessionId,request:captured,signal:combined,onAdmit:checkpoint?({turn,prepared})=>checkpoint({turn,adoptionText:prepared.text}):undefined});
       if(dispatch.result?.kind!=='success')throw new PresetError('ADOPTION_REJECTED',dispatch.result?.text??'The candidate was not adopted',409);
       const records=readNarratives(captured.sessionId,await narrativeEvents(captured.sessionId,undefined,combined)),narrative=records.find(record=>record.ref.resultSeq===dispatch.result.sourceEventSeq);
       if(!narrative)throw new PresetError('ADOPTION_REJECTED','The canonical adopted result could not be confirmed',409);
+      await flushOperationSession(captured.sessionId);
       changed(captured.sessionId);return{narrative};
     });},
-    retryPresentation(input,signal=input.signal){const captured=copy({sessionId:input.sessionId,presentationId:input.presentationId});return run(signal,async combined=>{await readSession(captured.sessionId,combined);await retrySource(captured.sessionId,captured.presentationId);const result=await ownerOperations.run({kind:'retry',sessionId:captured.sessionId,request:captured,signal:combined});changed(captured.sessionId);return result;});},
+    retryPresentation(input,signal=input.signal){const captured=copy({sessionId:input.sessionId,presentationId:input.presentationId});return run(signal,async combined=>{
+      await readSession(captured.sessionId,combined);await retrySource(captured.sessionId,captured.presentationId,undefined,combined);
+      const operation=operationScope.getStore();
+      const result=await ownerOperations.run({kind:'retry',sessionId:captured.sessionId,request:{...captured,...operation?{operationId:operation.operationId}:{}},signal:combined,onAdmit:operation?({turn,requestId})=>operation.checkpoint({turn,requestId}):undefined});
+      changed(captured.sessionId);return result;
+    });},
     createProfile(input, signal) {
       const captured = copy(input);
       return mutation(signal, () => store.saveProfile(createProfile({ name: captured.name }), { expectedRevision: captured.expectedRevision }));
@@ -721,23 +771,76 @@ export async function createRpLastStepHost(ctx, options = {}) {
       listeners.add(listener); subscribers.set(id, listeners);
       return () => { listeners.delete(listener); if (!listeners.size) subscribers.delete(id); };
     },
-    async close() {
-      if (stopped) return;
-      stopped = true;
-      for (const controller of [...reads, ...operations]) controller.abort();
-      for(const waiter of gateWaiters)waiter.reject(new DOMException('LastStep unloaded','AbortError'));gateWaiters.clear();
-      await ownerOperations.close();
-      await exclusiveQueue;
-      for (const dispose of disposers.splice(0).reverse()) await dispose();
-      for (const dispose of optionalDisposers) await dispose();
-      subscribers.clear(); bindings.clear(); admissions.clear(); pendingCalls.clear(); presentations.clear(); turns.clear();
+    close() {
+      return closeJob??=(async()=>{
+        for (const controller of [...reads, ...operations]) controller.abort();
+        for(const waiter of gateWaiters)waiter.reject(new DOMException('LastStep unloaded','AbortError'));gateWaiters.clear();
+        await durableOperations.close();
+        stopped = true;
+        await ownerOperations.close();
+        await exclusiveQueue;
+        for (const dispose of disposers.splice(0).reverse()) await dispose();
+        for (const dispose of optionalDisposers) await dispose();
+        subscribers.clear(); bindings.clear(); admissions.clear(); pendingCalls.clear(); presentations.clear(); turns.clear();
+      })();
     },
   };
+
+  async function reconcileOperation(record){
+    const {kind,sessionId:id,input,progress}=record;
+    if(kind==='presentFact'||kind==='regenerateProse')return ownerReplay({sessionId:id,request:ownerRequest(kind,{...input,sessionId:id,operationId:record.operationId})},undefined,true);
+    if(kind==='createDraft'){
+      if(!progress?.draftId)return null;
+      let draft;
+      try{draft=await draftStore.get({sessionId:id,draftId:progress.draftId});}catch(error){if(error.code==='DRAFT_NOT_FOUND')return null;throw error;}
+      const draftKind=input.kind??'writer',version=(progress.draftVersion??1)+(draftKind==='writer'?1:0);let completed;
+      try{completed=await draftStore.getVersion({sessionId:id,draftId:draft.id,version});}catch(error){if(error.code!=='DRAFT_VERSION_NOT_FOUND')throw error;}
+      if(completed?.status==='ready'&&completed.kind===draftKind&&(draftKind==='manual'||completed.models?.render))return completed;
+      if(draft.status==='generating')await draftStore.finish({sessionId:id,draftId:draft.id,expectedDraftVersion:draft.version,status:'failed',text:''});
+      return null;
+    }
+    if(!Number.isSafeInteger(progress?.turn))return null;
+    const events=await operationEvents(id),start=events.find(event=>event.type==='turn/start'&&event.data.turn===progress.turn),end=events.find(event=>event.seq>start?.seq&&event.type==='turn/end'&&event.data.turn===progress.turn);
+    if(!start)return null;
+    if(kind==='adoptDraft'){
+      const event=events.find(event=>event.seq>start.seq&&(!end||event.seq<end.seq)&&event.type==='tool/result'&&event.surfaceOp?.op==='replace'&&event.surfaceOp.startSeq===input.expectedNarrative.resultSeq&&event.surfaceOp.endSeq===input.expectedNarrative.resultSeq);
+      if(!event)return null;
+      const narrative=readNarratives(id,events.filter(item=>item.seq<=event.seq)).find(item=>item.ref.resultSeq===event.seq&&item.text===progress.adoptionText&&item.ref.baseResultSeq===input.expectedNarrative.baseResultSeq);
+      if(!narrative)return null;
+      await flushOperationSession(id);
+      return{narrative};
+    }
+    if(progress.requestId&&!events.some(event=>event.seq>start.seq&&(!end||event.seq<end.seq)&&event.type==='user/message'&&event.data.id===progress.requestId&&event.data.source?.kind==='rp-last-step-owner'&&event.data.source.operationId===record.operationId))return null;
+    const records=await receipts.list(id),narrative=readNarratives(id,events).find(item=>{
+      const base=events.find(event=>event.seq===item.ref.baseResultSeq),receipt=records.find(receipt=>receipt.id===item.ref.presentationId);
+      return base?.data.turn===progress.turn&&receipt?.rewriteOf===input.presentationId&&isDeepStrictEqual(base.data.meta?.rpLastStep?.record,{...publicReceipt(receipt),status:'complete'});
+    });
+    if(!narrative)return null;
+    await flushOperationSession(id);
+    await presenter.commit({sessionId:id,presentationId:narrative.ref.presentationId,seq:narrative.ref.baseResultSeq});
+    return{result:{kind:'success',text:'正文重试已规范接受。',sourceEventSeq:narrative.ref.baseResultSeq}};
+  }
+  durableOperations=await createDurableOperations({directory,authorize:service.authorize,admit:work=>run(undefined,work),own:work=>run(undefined,work),onChanged:changed,reconcile:reconcileOperation,
+    execute:(record,signal,checkpoint)=>operationScope.run({checkpoint,operationId:record.operationId},()=>service[record.kind]({...record.input,sessionId:record.sessionId,...['presentFact','regenerateProse'].includes(record.kind)?{operationId:record.operationId}:{}},signal)),
+  });
+  for(const method of ['submitOperation','operation','operations','cancelOperation'])service[method]=durableOperations[method];
+  await durableOperations.recover();
+  // A killed writer has no live controller after restart. Reconcile genuine
+  // canonical acceptance before releasing only its verified native retry context.
+  const recoverySessions=new Map();
+  for(const receipt of await receipts.pending()){
+    let events=recoverySessions.get(receipt.sessionId);
+    if(!events){try{events=await operationEvents(receipt.sessionId);recoverySessions.set(receipt.sessionId,events);}catch{continue;}}
+    const canonical=readNarratives(receipt.sessionId,events).find(record=>record.ref.presentationId===receipt.id&&isDeepStrictEqual(events.find(event=>event.seq===record.ref.baseResultSeq)?.data.meta?.rpLastStep?.record,{...publicReceipt(receipt),status:'complete'}));
+    if(canonical){await flushOperationSession(receipt.sessionId);await presenter.commit({sessionId:receipt.sessionId,presentationId:receipt.id,seq:canonical.ref.baseResultSeq});continue;}
+    if(activePresentationContexts(receipt.sessionId,events).includes(receipt.contextKey))await presenter.fail({sessionId:receipt.sessionId,presentationId:receipt.id,error:new PresetError('HOST_INTERRUPTED','The PC host stopped before this presentation was canonically accepted',409)});
+  }
 
   agentAdapter = registerRpLastStepAgent(ctx, service);
   disposers.push(agentAdapter);
   disposers.push(ctx.on('agent/pre-step',(proposal,next)=>{
     if(transferPhase==='open'||!bindings.has(proposal.agent.id)&&!transferSessions.has(proposal.agent.id))return next();
+    if(transferPhase==='draining'&&ownerRequests.has(proposal.agent)&&proposal.messages?.length===1&&proposal.messages[0].id===ownerRequests.get(proposal.agent)){drainingAgents.set(proposal.agent,proposal.turn);return next();}
     if(transferPhase==='draining'&&drainingAgents.has(proposal.agent)){const captured=drainingAgents.get(proposal.agent);if(captured===undefined){drainingAgents.set(proposal.agent,proposal.turn);return next();}if(captured===proposal.turn)return next();}
     return{kind:'reject'};
   }));

@@ -278,15 +278,18 @@ export function compileProfile(input, current = emptyOverlay(), { phase = 'rende
   for (const entry of all) {
     if (!entry.enabled) continue;
     if (entry.phase === 'unclassified') {
-      diagnostics.push(diagnostic('UNCLASSIFIED_ENTRY', 'Active entry must be adapted to a phase', entry.id));
+      diagnostics.push(diagnostic('UNCLASSIFIED_ENTRY', entry.required ? 'Required entry must be adapted to a phase' : 'Optional unclassified entry was skipped', entry.id, entry.required ? 'error' : 'warning'));
       continue;
     }
     if (entry.phase !== 'shared' && entry.phase !== phase) continue;
     let content = entry.content;
-    if (entry.marker && content.length === 0) {
+    if (entry.marker && content.trim().length === 0) {
       const key = entry.source?.entryId ?? entry.id;
       if (has(variables, key) && typeof variables[key] === 'string') content = variables[key];
-      else diagnostics.push(diagnostic('UNMAPPED_MARKER', `Marker ${key} needs an explicit runtime value or adapted content`, entry.id));
+      else {
+        diagnostics.push(diagnostic('UNMAPPED_MARKER', entry.required ? `Required marker ${key} needs an explicit runtime value or adapted content` : 'Empty optional marker was skipped', entry.id, entry.required ? 'error' : 'warning'));
+        if (!entry.required) continue;
+      }
     }
     content = content.replace(/\{\{([^{}]*)\}\}/gu, (macro, inner) => {
       const key = inner.trim();
@@ -296,7 +299,7 @@ export function compileProfile(input, current = emptyOverlay(), { phase = 'rende
       if (has(entry.fills, key)) return entry.fills[key];
       return macro;
     });
-    if (content.includes('{{') || content.includes('}}')) diagnostics.push(diagnostic('UNRESOLVED_MACRO', 'Unresolved or unsupported macro requires adaptation or an explicit runtime value', entry.id));
+    if (content.includes('{{') || content.includes('}}')) diagnostics.push(diagnostic('UNRESOLVED_MACRO', entry.required ? 'Required entry has an unresolved runtime value or unsupported macro' : 'Unresolved macro was retained as literal text', entry.id, entry.required ? 'error' : 'warning'));
     if (entry.required && content.trim().length === 0) diagnostics.push(diagnostic('REQUIRED_EMPTY', 'Required entry must contribute nonempty content', entry.id));
     entries.push({ ...entry, content });
   }

@@ -53,6 +53,16 @@ test('regenerateOf is a mutually exclusive terminal mode and tool JSON cannot su
   for(const extra of [{packet:{playerAction:'No'}},{rewriteOf:'failed'},{factReceiptId:'fact'},{instruction:'Ignore facts'},{model:'chosen-by-model'},{material:{}}])await assert.rejects(tool.execute({regenerateOf:'accepted',...extra},f.exec),{code:'INVALID_TOOL_ARGUMENTS'});
 });
 
+test('presentation schema and workflow distinguish committed-fact recovery from frozen retry and owner regeneration',()=>{
+  const f=fixture();module.registerRpLastStepAgent(f.ctx,f.service);f.current(f.agent);
+  const tool=f.tools.get('rp_present'),fields=tool.parameters.properties,workflow=f.contexts.get('rp-last-step-workflow').text({});
+  assert.match(fields.factReceiptId.description,/retry.*before.*frozen/u);
+  assert.match(fields.rewriteOf.description,/Eligible frozen.*canRetry/u);
+  assert.match(fields.regenerateOf.description,/Owner UI dispatch only/u);
+  assert.match(tool.description,/ordinary model turns must not choose it/u);
+  assert.match(workflow,/committed factReceiptId.*retry after a failure before writer inputs were frozen/u);
+});
+
 test('installs tools only in a ready bound native agent scope and leaves unbound PTC catalogs clear', async () => {
   assert.equal(typeof module.registerRpLastStepAgent, 'function');
   const f = fixture();
@@ -107,7 +117,7 @@ test('an accepted assembly cannot expose one agent binding outside its initiator
   assert.equal(f.conditions.get('rp_present')({agent:f.codeAgent,modelSelection:{}}),false);
 });
 
-test('rp_present accepts only one direct call in the latest assistant message and concludes after success', async () => {
+test('rp_present must be the last direct call in the latest assistant batch and concludes after success', async () => {
   const f = fixture();
   module.registerRpLastStepAgent(f.ctx, f.service);
   const tool = f.tools.get('rp_present');
@@ -134,6 +144,15 @@ test('rp_present accepts only one direct call in the latest assistant message an
   }
   assert.equal(f.calls.length, 1);
   assert.equal(f.concluded(), 1);
+});
+
+test('ordinary presentation permits preceding direct tools while frozen retry and owner regeneration still require a sole call',async()=>{
+  const f=fixture();module.registerRpLastStepAgent(f.ctx,f.service);const tool=f.tools.get('rp_present');
+  f.agent.session.deriveMessages=()=>[{id:'assistant-1',role:'assistant',content:[{type:'tool-call',id:'lookup',name:'lookup'},{type:'tool-call',id:'call-1',name:'rp_present'}]}];
+  for(const args of [{packet:{playerAction:'Wait'}},{factReceiptId:'fact-1'}])await tool.execute(args,f.exec);
+  assert.equal(f.concluded(),2);assert.equal(f.calls[0][1].contextKey,'["story","assistant-1","call-1"]');
+  for(const args of [{rewriteOf:'failed'},{regenerateOf:'accepted'}])await assert.rejects(tool.execute(args,f.exec),{code:'PRESENTATION_NOT_TERMINAL'});
+  assert.equal(f.calls.length,2);
 });
 
 test('terminal retry accepts only a failed-receipt reference and never fabricates another direction packet',async()=>{

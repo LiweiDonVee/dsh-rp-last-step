@@ -181,7 +181,7 @@ test('read snapshots cannot change store state and identifiers never become file
   assert.equal(serialized.revision, 2);
 });
 
-test('ready bindings reject active unclassified modules while explicit variables may remain unresolved until runtime', async (t) => {
+test('ready bindings reject required unclassified modules while explicit variables may remain unresolved until runtime', async (t) => {
   const { store } = await temporaryStore(t);
   const bad = readyProfile('unclassified');
   bad.entries[0].phase = 'unclassified';
@@ -192,6 +192,17 @@ test('ready bindings reject active unclassified modules while explicit variables
   await store.saveProfile(native, { expectedRevision: 1 });
   await store.bindSession('story', { profileId: native.id, expectedRevision: 2 });
   assert.equal((await store.binding('story')).profile.id, native.id);
+});
+
+test('optional unclassified modules do not prevent ordinary binding, captured binding or builtin setup',async t=>{
+  const {store}=await temporaryStore(t),profile=readyProfile('optional');
+  profile.entries.push({...profile.entries[0],id:'unclassified',required:false,phase:'unclassified',content:'Retain this original'});
+  await store.saveProfile(profile,{expectedRevision:0});await store.bindSession('story',{profileId:profile.id,expectedRevision:1});
+  const binding=await store.binding('story');assert.equal(compileProfile(binding.profile,binding.overlay).blocked,false);
+  await store.bindCapturedSession('child',{profileId:profile.id,version:1,overlay:binding.overlay,expectedRevision:2});
+  const builtin=await store.ensureBuiltinProfile({key:'optional-unclassified',profile:{name:profile.name,entries:profile.entries}});
+  assert.equal((await store.profile(builtin.profileId)).entries[1].content,'Retain this original');
+  assert.deepEqual((await store.profile(profile.id)).entries,profile.entries);
 });
 
 test('unknown sources, bindings, profiles and versions are reported without changing revision', async (t) => {

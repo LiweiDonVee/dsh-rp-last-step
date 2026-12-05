@@ -134,7 +134,7 @@ test('new candidates capture the current writer route once while retaining the o
 test('note outcome releases assembly failure but frozen writer retry consumes the initial claim',async t=>{
   const outcomes=[];
   const material={id:'prepared',authorNote:{id:'note',version:1,claimId:'original-claim'},materials:{entries:[],history:[],recentProse:[],guidance:'Keep failure.'}};
-  const assembly=await fixture(t,{maxAssemblySteps:1,prepareContext:async()=>material,presentationOutcome:input=>outcomes.push(input),steps:[{commit:false}]});
+  const assembly=await fixture(t,{entries:[entry('required','',{required:true})],maxAssemblySteps:1,prepareContext:async()=>material,presentationOutcome:input=>outcomes.push(input),steps:[{commit:false}]});
   await assert.rejects(present(assembly.presenter),{code:'ASSEMBLY_LIMIT'});assert.equal(outcomes.at(-1).status,'failed-before-freeze');
   const f=await fixture(t,{prepareContext:async()=>material,presentationOutcome:input=>outcomes.push(input),steps:[{commit:true},new Error('writer unavailable'),'Recovered prose.']});
   await assert.rejects(present(f.presenter));assert.equal(outcomes.at(-1).status,'failed-after-freeze');
@@ -221,18 +221,43 @@ test('assembly reads and patches the latest local overlay, then freezes only ren
   await assert.rejects(f.presenter.commit({ sessionId: 'other', presentationId: result.id }), { code: 'RECEIPT_NOT_FOUND' });
 });
 
-test('locked writes and required-empty or unresolved content block the writer without persisting edits', async (t) => {
+test('required-empty and required unresolved content block the writer without persisting edits', async (t) => {
   for (const { entries, step, code } of [
-    { entries: [entry('style', 'Locked', { locked: true })], step: { operations: [{ op: 'replace', entryId: 'style', content: 'Changed' }], commit: true }, code: 'ASSEMBLY_LIMIT' },
     { entries: [entry('style', '', { required: true })], step: { commit: true }, code: 'ASSEMBLY_LIMIT' },
-    { entries: [entry('style', '{{unknown}}')], step: { commit: true }, code: 'ASSEMBLY_LIMIT' },
-    { entries: [entry('style', '', { marker: true })], step: { commit: true }, code: 'ASSEMBLY_LIMIT' },
+    { entries: [entry('style', '{{unknown}}', { required: true })], step: { commit: true }, code: 'ASSEMBLY_LIMIT' },
+    { entries: [entry('style', '', { marker: true, required: true })], step: { commit: true }, code: 'ASSEMBLY_LIMIT' },
   ]) {
     const f = await fixture(t, { entries, steps: [step], maxAssemblySteps: 1 });
     await assert.rejects(present(f.presenter), { code });
     assert.equal(f.calls.length, 1);
     assert.equal((await f.store.snapshot()).revision, 2);
     assert.equal((await f.presenter.state('story'))[0].status, 'failed');
+  }
+});
+
+test('optional unclassified modules and empty markers skip with warnings while unknown text reaches the writer unchanged',async t=>{
+  const entries=[entry('optional','Original unresolved responsibilities',{phase:'unclassified'}),entry('marker',' \n ',{marker:true}),entry('literal','Keep {{unknown}} literally')];
+  const f=await fixture(t,{entries,steps:[{commit:true},request=>{assert.deepEqual(request.input.modules,[{role:'system',content:'Keep {{unknown}} literally'}]);return 'Rendered with the saved optional profile.';}]});
+  const result=await present(f.presenter);assert.equal(result.status,'rendered');assert.deepEqual(result.warnings.map(item=>item.code),['UNCLASSIFIED_ENTRY','UNMAPPED_MARKER','UNRESOLVED_MACRO']);
+  assert.deepEqual((await f.store.profile('preset')).entries.map(item=>item.content),entries.map(item=>item.content));assert.equal((await f.store.snapshot()).revision,2);
+});
+
+test('assembly format and decision exhaustion uses only the saved compilable composition and never persists proposed edits',async t=>{
+  for(const step of ['not JSON',{commit:false,operations:[{op:'replace',entryId:'style',content:'UNCOMMITTED'}]}, {commit:true,operations:[{op:'replace',entryId:'style',content:'REJECTED'}]}]){
+    const f=await fixture(t,{entries:[entry('style','Saved protected prose',{locked:true})],maxAssemblySteps:2,steps:[step,step,request=>{assert.deepEqual(request.input.modules,[{role:'system',content:'Saved protected prose'}]);return 'Fallback prose.';}]});
+    const result=await present(f.presenter);assert.equal(result.text,'Fallback prose.');assert.equal(f.calls.length,3);assert.ok(result.warnings.some(item=>item.code==='ASSEMBLY_FALLBACK'));
+    assert.deepEqual((await f.store.binding('story')).overlay,{entries:{},additions:[]});assert.equal((await f.store.snapshot()).revision,2);
+  }
+  const f=await fixture(t,{maxAssemblySteps:2,steps:[{commit:false,operations:[{op:'replace',entryId:'style',content:'UNCOMMITTED'}]},{commit:false},request=>{assert.equal(request.input.modules[0].content,'Use vivid prose.');return 'Default prose.';}]});
+  assert.equal((await present(f.presenter)).text,'Default prose.');assert.deepEqual((await f.store.binding('story')).overlay,{entries:{},additions:[]});
+  const defaults=await fixture(t,{steps:[...Array.from({length:8},()=>({commit:false})),'Prose after eight undecided assembly steps.']});
+  const afterEight=await present(defaults.presenter);assert.equal(afterEight.text,'Prose after eight undecided assembly steps.');assert.equal(defaults.calls.length,9);assert.equal((await defaults.receipts.get(afterEight.id)).assemblyAttempts,8);
+});
+
+test('assembly provider failure and cancellation do not use the saved-composition fallback',async t=>{
+  for(const error of [new Error('provider unavailable'),new DOMException('Cancelled','AbortError')]){
+    const f=await fixture(t,{maxAssemblySteps:1,steps:[error,'Writer must not run']});
+    await assert.rejects(present(f.presenter),error.name==='AbortError'?{name:'AbortError'}:{code:'PRESENTATION_FAILED'});assert.equal(f.calls.length,1);
   }
 });
 
@@ -448,4 +473,29 @@ test('migration sees immutable ST insertion/order/extension metadata and persist
   assert.equal(rendered.text, 'The gate stays shut.');
   assert.equal(subsequentInputs.length, 2);
   assert.doesNotMatch(JSON.stringify(subsequentInputs), /sourceMetadata|injection_depth|regex_scripts|TavernHelper|FOO|SOURCE_CREDENTIAL|DO_NOT_EXECUTE_SCRIPT/u);
+});
+// Append this case to the upstream presenter.test.mjs and run the suite on the patched source.
+
+test('failed writer retry retains the selected prose reference even after the story is reassigned', async t => {
+  const first = { bookId: 'white-tower', title: 'White Tower', author: 'Fixture', version: 1, note: 'FIRST PROSE' };
+  const second = { ...first, version: 2, note: 'SECOND PROSE' };
+  let current = first;
+  let reads = 0;
+  const f = await fixture(t, {
+    readProseReference: ({ sessionId }) => {
+      assert.equal(sessionId, 'story');
+      reads++;
+      return current;
+    },
+    steps: [{ commit: true }, new Error('writer unavailable'), 'Recovered original prose.'],
+  });
+  await assert.rejects(present(f.presenter), { code: 'PRESENTATION_FAILED' });
+  const failed = (await f.presenter.state('story'))[0];
+  current = second;
+  const retry = await f.presenter.rewrite({ sessionId: 'story', presentationId: failed.id, contextKey: 'reference-retry', baseModel });
+  assert.equal(retry.text, 'Recovered original prose.');
+  assert.equal(reads, 1);
+  assert.equal(f.calls[0].input.literaryReference, undefined);
+  assert.deepEqual(f.calls[1].input.literaryReference, first);
+  assert.deepEqual(f.calls[2].input.literaryReference, first);
 });

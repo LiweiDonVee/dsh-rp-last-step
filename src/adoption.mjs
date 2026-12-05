@@ -8,7 +8,7 @@ const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value)
 const safeError=error=>error instanceof PresetError?`${error.code}: ${error.message}`:error?.name==='AbortError'?'正文管理操作已取消。':'正文管理操作未能完成。';
 
 /** Owner commands create real native turns; temporary hooks match one inbox request and turn. */
-export function createOwnerOperations(ctx,{prepare,complete,enterScope=()=>()=>{},replay=()=>null,withDraftVersion=(_input,work)=>work()}){
+export function createOwnerOperations(ctx,{prepare,complete,enterScope=()=>()=>{},enterRequest=()=>()=>{},replay=()=>null,withDraftVersion=(_input,work)=>work()}){
   const pending=new Map(),queues=new Map(),lifetimes=new Set(),jobs=new Set(),activities=new Set();
   let connected=false,disconnect=()=>{},stopped=false;
   function capable(agent,kind){return !stopped&&connected&&typeof ctx.typertGateway?.invoke==='function'&&agent?.status==='idle'&&typeof agent.followup==='function'&&typeof agent.whenIdle==='function'&&typeof agent.session?.snapshotEvents==='function'&&typeof agent.session?.append==='function'&&(kind==='adopt'||typeof agent.ctx?.tools?.guard==='function');}
@@ -19,8 +19,7 @@ export function createOwnerOperations(ctx,{prepare,complete,enterScope=()=>()=>{
     const toolArgs=operation.kind==='retry'?{rewriteOf:operation.request.presentationId}:initial.toolArgs;
     if(agent.status!=='idle')throw new PresetError('PRESENTATION_BUSY','The story started other work before this operation',409);
     const requestId=randomUUID(),releases=[];
-    let turn,step,seq,failure,finished=false,resolveEnd,guarded=false;
-    const end=new Promise(resolve=>{resolveEnd=resolve;});
+    let turn,step,seq,failure,finished=false,guarded=false;
     const cleanup=()=>{for(const release of releases.splice(0).reverse())release();};
     const reject=error=>{failure??=error;return{kind:'reject'};};
     const aborted=()=>{
@@ -30,7 +29,7 @@ export function createOwnerOperations(ctx,{prepare,complete,enterScope=()=>()=>{
     signal.addEventListener('abort',aborted,{once:true});
     releases.push(()=>signal.removeEventListener('abort',aborted));
     releases.push(ctx.on('session/event',(session,event)=>{
-      if(session===agent.session&&turn!==undefined&&event.type==='turn/end'&&event.data.turn===turn){finished=true;cleanup();resolveEnd();}
+      if(session===agent.session&&turn!==undefined&&event.type==='turn/end'&&event.data.turn===turn){finished=true;cleanup();}
     }));
     releases.push(ctx.on('agent/pre-step',async(proposal,next)=>{
       if(proposal.agent!==agent)return next();
@@ -49,6 +48,7 @@ export function createOwnerOperations(ctx,{prepare,complete,enterScope=()=>()=>{
       if(signal.aborted)return reject(new DOMException('Owner operation cancelled','AbortError'));
       try{
         const prepared=await prepare({kind:operation.kind,request:operation.request,agent,signal});signal.throwIfAborted();
+        await operation.onAdmit?.({turn,requestId,prepared});signal.throwIfAborted();
         if(operation.kind==='adopt'){
           seq=await withDraftVersion({request:operation.request,agent},()=>{
             const events=agent.session.snapshotEvents(),ref=prepared.narrative.ref;requireLatestNarrative(agent.id,events,ref);
@@ -60,9 +60,9 @@ export function createOwnerOperations(ctx,{prepare,complete,enterScope=()=>()=>{
           });
           return{kind:'reject'};
         }
-        if(revision(operation.kind)){
-          if(JSON.stringify(prepared.toolArgs)!==JSON.stringify(toolArgs))return reject(new PresetError('OWNER_REQUEST_CONFLICT','The selected presentation mode changed before dispatch',409));
-          releases.push(enterScope({kind:operation.kind,request:operation.request,agent,turn,prepared,requestId,signal}));
+        if(revision(operation.kind)||operation.kind==='retry'){
+          if(revision(operation.kind)&&JSON.stringify(prepared.toolArgs)!==JSON.stringify(toolArgs))return reject(new PresetError('OWNER_REQUEST_CONFLICT','The selected presentation mode changed before dispatch',409));
+          releases.push(enterScope({kind:operation.kind,request:operation.request,agent,turn,prepared:{...prepared,toolArgs},requestId,signal}));
         }
         releases.push(agent.ctx.tools.guard(exec=>{
           if(exec.agent!==agent)return undefined;
@@ -77,8 +77,9 @@ export function createOwnerOperations(ctx,{prepare,complete,enterScope=()=>()=>{
       }catch(error){return reject(error);}
     }));
     try{
-      agent.followup({id:requestId,role:'user',source:{kind:'user'},content:[{type:'text',text:operation.kind==='adopt'?'采用上一轮正文的表达候选，不改变任何事实，也不推进剧情。':`仅执行本次 owner 正文请求：单独调用 rp_present(${JSON.stringify(toolArgs)})。不运行事实、其他工具或其他正文模式；写作指导由 owner 请求独立捕获。`}]});
-      await Promise.race([end,agent.whenIdle()]);
+      releases.push(enterRequest({agent,requestId}));
+      agent.followup({id:requestId,role:'user',source:{kind:'rp-last-step-owner',operation:operation.kind,...operation.request.operationId?{operationId:operation.request.operationId}:{}},content:[{type:'text',text:operation.kind==='adopt'?'采用上一轮正文的表达候选，不改变任何事实，也不推进剧情。':`仅执行本次 owner 正文请求：单独调用 rp_present(${JSON.stringify(toolArgs)})。不运行事实、其他工具或其他正文模式；写作指导由 owner 请求独立捕获。`}]});
+      await agent.whenIdle();
       if(failure)throw failure;signal.throwIfAborted();
       if(turn===undefined)throw new PresetError('OWNER_REQUEST_CONFLICT','The specific owner request was not admitted; story text is unchanged',409);
       if(operation.kind==='adopt'){
@@ -103,7 +104,7 @@ export function createOwnerOperations(ctx,{prepare,complete,enterScope=()=>()=>{
           const runs=invocation.agent.session.snapshotEvents().filter(event=>event.type==='command/run'&&event.data?.commandId===invocation.commandId&&event.data.name===name&&event.data.source?.kind==='user'&&event.data.args?.trim().split(/\s+/u).join(' ')===parts.join(' '));
           if(typeof invocation.commandId!=='string'||runs.length!==1)return{kind:'error',text:'The exact public owner command source is unavailable'};
         }
-        const activity=execute(operation,invocation.agent,invocation.signal);activities.add(activity);
+        const activity=execute(operation,invocation.agent,invocation.signal);operation.activity=activity;activities.add(activity);
         try{return await activity;}catch(error){operation.error=error;return{kind:'error',text:safeError(error)};}finally{activities.delete(activity);}
       }}));
       let active=true;disconnect=()=>{if(!active)return;active=false;connected=false;for(const release of releases.reverse())release();};return disconnect;
@@ -114,10 +115,10 @@ export function createOwnerOperations(ctx,{prepare,complete,enterScope=()=>()=>{
       const job=(queues.get(captured.sessionId)??Promise.resolve()).then(async()=>{
         const previous=revision(captured.kind)?await replay(captured):null;if(previous)return{replay:previous};
         signal.throwIfAborted();if(!capable(ctx.agents.get(captured.sessionId),captured.kind))throw new PresetError('OWNER_OPERATION_UNAVAILABLE','This idle native story cannot dispatch the requested operation',409);
-        const token=randomUUID(),operation={...captured,signal,claimed:false};pending.set(token,operation);
+        const token=randomUUID(),operation={...captured,signal,claimed:false,onAdmit:input.onAdmit};pending.set(token,operation);
         const args=revision(captured.kind)?`${captured.request.operationId} ${captured.request.ownerOperation.requestHash} ${token}`:token;
         try{const dispatch=await ctx.typertGateway.invoke({namespace:'commands',method:'execute',args:{agentId:captured.sessionId,line:`/${commands[captured.kind]} ${args}`,submittedAttachments:[]},peer:ctx.connection.browserPeer,signal});if((captured.kind==='adopt'||revision(captured.kind))&&operation.error)throw operation.error instanceof PresetError||operation.error?.name==='AbortError'?operation.error:new PresetError('PRESENTATION_FAILED','The owner presentation could not be completed',409);return dispatch;}
-        finally{pending.delete(token);}
+        finally{pending.delete(token);if(operation.activity)await operation.activity.catch(()=>{});}
       });
       const settled=job.then(()=>undefined,()=>undefined);queues.set(captured.sessionId,settled);jobs.add(settled);
       void settled.then(()=>{lifetimes.delete(lifetime);jobs.delete(settled);if(queues.get(captured.sessionId)===settled)queues.delete(captured.sessionId);});return job;

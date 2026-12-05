@@ -37,7 +37,7 @@ test('public SDK calls use only the selected model and isolated system plus one 
   const result = await call({ ...options, onText: (value) => deltas.push(value) });
   assert.equal(result.text, 'Rain falls.');
   assert.equal(deltas.join(''), 'Rain falls.');
-  assert.deepEqual(request, { provider: 'local', model: 'writer', maxTokens: 50, system: 'Write public prose', messages: [{ role: 'user', content: [{ type: 'text', text: '{"playerAction":"Wait"}' }] }], signal: undefined });
+  assert.deepEqual(request, { provider: 'local', model: 'writer', maxTokens: 50, sessionId: options.sessionId, system: 'Write public prose', messages: [{ role: 'user', content: [{ type: 'text', text: '{"playerAction":"Wait"}' }] }], signal: undefined });
   assert.deepEqual(result.usage, { inputTokens: 10, outputTokens: 4 });
   assert.deepEqual(result.config, { provider: 'local', model: 'writer', maxTokens: 50 });
 });

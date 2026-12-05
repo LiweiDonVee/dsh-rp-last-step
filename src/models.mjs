@@ -56,7 +56,7 @@ export function createModelCaller(ctx) {
       signal?.throwIfAborted();
       actual = resolveModelConfig(prepared.config);
       if (actual.provider !== selected.provider || actual.model !== selected.model) throw modelError('MODEL_ROUTE_CHANGED');
-      const stream = prepared.stream({ ...actual, system, messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(input) }] }], signal });
+      const stream = prepared.stream({ ...actual, sessionId, system, messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(input) }] }], signal });
       for await (const chunk of stream) {
         signal?.throwIfAborted();
         if (finish) throw modelError('MODEL_STREAM_INVALID');

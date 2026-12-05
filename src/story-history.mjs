@@ -10,6 +10,7 @@ export function validFactProjection(value){
 /** Database selects facts; only real accepted canonical results can supply a body. */
 export function projectStoryHistory(sessionId,events,projection){
   const canonical=readNarratives(sessionId,events),byId=new Map(canonical.map(record=>[record.ref.presentationId,record]));
+  const bySeq=new Map();for(const event of events)if(!bySeq.has(event.seq))bySeq.set(event.seq,event);
   if(projection!==undefined&&!validFactProjection(projection))unavailable();
   if(canonical.some(record=>record.narrativeVersion?.factRoundId)&&projection===undefined)unavailable();
   const groups=new Map(),db=new Map((projection?.groups??[]).map(group=>[group.roundId,group]));
@@ -22,7 +23,7 @@ export function projectStoryHistory(sessionId,events,projection){
   for(const record of canonical){
     let root=record,seen=new Set();
     while(!root.narrativeVersion&&!seen.has(root.ref.presentationId)){
-      const metadata=events.find(event=>event.seq===root.ref.baseResultSeq)?.data?.meta?.rpLastStep?.record;
+      const metadata=bySeq.get(root.ref.baseResultSeq)?.data?.meta?.rpLastStep?.record;
       if(!metadata?.rewriteOf||!byId.has(metadata.rewriteOf))break;
       seen.add(root.ref.presentationId);root=byId.get(metadata.rewriteOf);
     }
