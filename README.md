@@ -26,13 +26,13 @@ flowchart TD
 
 ## 安装
 
-当前 0.4.2 需要 **DSH 0.2.2-rc.1** 或更新的兼容版本。正式呈现需要 **原生工具模式**；纯 PTC 会话可迁移、编辑和预览，不能启用终止呈现。插件不会自动修改工具模式。旧 0.2.0 的 rc.2 验收记录保留作历史证据。
+0.4.8 需要 DSH `>=0.2.2-rc.1 <0.3.0-0`。正式呈现需要 **原生工具模式**；纯 PTC 会话可迁移、编辑和预览，不能启用终止呈现。插件不会自动修改工具模式。旧 0.2.0 的 rc.2 验收记录保留作历史证据。
 
-1. 安装包为 `dsh-rp-last-step-0.4.2.tgz`，下载入口为 [Releases](https://github.com/LiweiDonVee/dsh-rp-last-step/releases)。
+1. 安装包为 `dsh-rp-last-step-0.4.8.tgz`，下载入口为 [Releases](https://github.com/LiweiDonVee/dsh-rp-last-step/releases)。
 2. 完全退出 DSH，包括后台进程。在文件所在目录执行：
 
 ```powershell
-dsh plugin --profile desktop add ./dsh-rp-last-step-0.4.2.tgz
+dsh plugin --profile desktop add ./dsh-rp-last-step-0.4.8.tgz
 ```
 
 3. 重启 DSH。安装 RP Studio 1.5.0 时从 **RP ▾ → 写作预设与正文** 打开；单独安装时点击会话顶部的 **预设**，也可从右侧新增页签导航打开 **RP 最后一步**。
@@ -41,10 +41,10 @@ Web 模式将 `desktop` 改为 `web`。不需要另开服务、安装 Node/pnpm 
 
 ```powershell
 $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runtime/cli/bin/dsh.cmd'
-& $dshCli plugin --profile desktop add ./dsh-rp-last-step-0.4.2.tgz
+& $dshCli plugin --profile desktop add ./dsh-rp-last-step-0.4.8.tgz
 ```
 
-自定义安装位置请改为对应启动器。升级同样安装新版 tgz 并重启。安装包附 `SHA256SUMS.txt`；使用 `Get-FileHash ./dsh-rp-last-step-0.4.2.tgz -Algorithm SHA256` 核对。
+自定义安装位置请改为对应启动器。升级同样安装新版 tgz 并重启。安装包附 `SHA256SUMS.txt`；使用 `Get-FileHash ./dsh-rp-last-step-0.4.8.tgz -Algorithm SHA256` 核对。
 
 ## 从导入到第一轮正文
 
@@ -81,6 +81,14 @@ $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runti
 ![Loop 中的 RP 阶段](docs/images/loop.png)
 
 旧 RP 预设如果有专用末端渲染命令，需要把末端流程改为 `rp_present`。插件不会拦截未知世界工具，也不附带角色卡、世界或基础模拟引擎。工具参数示例见 [架构文档](docs/architecture.md)。
+
+## 长文与文笔参考
+
+从 0.4.8 起，写手可使用当前故事选定书目中的相关片段。安装 [参考材料 0.2.0](https://github.com/LiweiDonVee/dsh-rp-references/releases/tag/v0.2.0) 与 [RP Database 0.3.5](https://github.com/LiweiDonVee/dsh-rp-database/releases/tag/v0.3.5)，在 Database 配置 `embedding`。参考材料会直接使用这个向量模型。
+
+把 TXT 或 Markdown 通过 **参考材料 → 书目库 → 导入书目 → 书籍正文** 导入，再在 **本故事** 选为 **文笔** 参考并打开 **语义搜索**。展开 **检索片段** 可先预览命中。[导入与搜索完整步骤](https://github.com/LiweiDonVee/dsh-rp-references/blob/v0.2.0/README.md#导入长文)
+
+首次写作根据玩家行动、公开场景和已确定的后果查找文笔片段。片段在写手阶段使用，并随该稿的写作输入保存。切换参考书后，新的回合使用新选择，已有稿件的候选、重写和重试仍使用原来的片段。节奏和剧情参考由 RP GM 在自己的阶段使用。
 
 ## 数据库与主动上下文
 
@@ -135,9 +143,9 @@ pnpm package
 MIT 许可证。初始实现源自 [RP Studio 集成版本](https://github.com/LiweiDonVee/dsh-rp-studio/commit/f0c7cbba469b28b730b8b895ed2250c1d235fc77)，本仓库是 RP 最后一步后续开发与发布的主仓库。
 
 
-## DSH 0.2.2 compatibility
+## DSH 0.2.2 story-fork compatibility
 
-This release requires DSH `>=0.2.2-rc.1 <0.3.0-0`; the exact integration target is Desktop `0.2.2-rc.1`. Future versions in that range have not been individually accepted. Install Database/Context `0.3.2`, LastStep `0.4.2`, and GM/StoryKit `0.2.2` together when using story forks or saved-story restoration.
+The original story-fork and saved-story integration check used Desktop `0.2.2-rc.1`, Database/Context `0.3.2`, Last Step `0.4.2`, and GM/StoryKit `0.2.2`. Reference-book retrieval in Last Step `0.4.8` was verified separately on DSH `0.2.2-rc.5`.
 
 DSH 0.2.2 ordinary forks preserve a verified event prefix without adding a parent to the canonical Session header. The host-only `rpGM.sessionLineage({sessionId, signal})` returns `{sessionId, parentSessionId: string | null, inheritedEventCount}` from GM's existing durable binding and actual Session observations. RP owners derive ancestry from this result; canonical headers and event logs retain their original bytes. Conflicting legacy header parents or changed prefixes are rejected.
 

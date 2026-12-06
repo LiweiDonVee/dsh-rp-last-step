@@ -474,28 +474,60 @@ test('migration sees immutable ST insertion/order/extension metadata and persist
   assert.equal(subsequentInputs.length, 2);
   assert.doesNotMatch(JSON.stringify(subsequentInputs), /sourceMetadata|injection_depth|regex_scripts|TavernHelper|FOO|SOURCE_CREDENTIAL|DO_NOT_EXECUTE_SCRIPT/u);
 });
-// Append this case to the upstream presenter.test.mjs and run the suite on the patched source.
-
-test('failed writer retry retains the selected prose reference even after the story is reassigned', async t => {
-  const first = { bookId: 'white-tower', title: 'White Tower', author: 'Fixture', version: 1, note: 'FIRST PROSE' };
-  const second = { ...first, version: 2, note: 'SECOND PROSE' };
+test('initial prose searches the bounded public scene and later writing reuses the frozen reference', async t => {
+  const scene = [
+    'Push open the observatory.', 'Stage the discovery in silence.',
+    'The lock snapped.', 'The astronomer left.', 'The tower lost power.',
+    'Sparks lit the staircase.', 'A bell rang.', 'Smoke drifted overhead.',
+  ];
+  const long = text => `${text} ${'雨'.repeat(600)} QUERY_TAIL`;
+  const direction = {
+    playerAction: long(scene[0]), sceneInstruction: long(scene[1]),
+    resolvedChanges: [...scene.slice(2, 5).map(long), 'EXTRA_CHANGE'],
+    visibleConsequences: [...scene.slice(5).map(long), 'EXTRA_CONSEQUENCE'],
+    openHooks: ['UNRESOLVED_HOOK'], variables: { key: 'PACKET_VARIABLE' },
+  };
+  const first = { bookId: 'white-tower', title: 'White Tower', author: 'Fixture', version: 1, note: 'FIRST PROSE NOTE', excerpts: [{ text: 'FIRST PASSAGE' }] };
+  const second = { ...first, version: 2, note: 'SECOND PROSE NOTE', excerpts: [{ text: 'SECOND PASSAGE' }] };
   let current = first;
-  let reads = 0;
+  const queries = [];
+  const signal = new AbortController().signal;
   const f = await fixture(t, {
-    readProseReference: ({ sessionId }) => {
+    prepareContext: input => {
+      assert.deepEqual(input.packet, direction);
+      assert.equal(input.literaryReference, undefined);
+      return { materials: { entries: [], history: [{ content: 'PAST_CONTEXT' }], recentProse: ['RECENT_PROSE'] } };
+    },
+    readProseReference: ({ sessionId, query, signal: actualSignal }) => {
       assert.equal(sessionId, 'story');
-      reads++;
+      assert.equal(actualSignal, signal);
+      queries.push(query);
       return current;
     },
-    steps: [{ commit: true }, new Error('writer unavailable'), 'Recovered original prose.'],
+    steps: [{ commit: true }, new Error('writer unavailable'), 'Recovered original prose.', 'Regenerated prose.', 'Draft prose.'],
   });
-  await assert.rejects(present(f.presenter), { code: 'PRESENTATION_FAILED' });
+  await assert.rejects(present(f.presenter, { packet: direction, signal }), { code: 'PRESENTATION_FAILED' });
   const failed = (await f.presenter.state('story'))[0];
+  assert.deepEqual((await f.receipts.get(failed.id)).compiled.proseReference, first);
   current = second;
   const retry = await f.presenter.rewrite({ sessionId: 'story', presentationId: failed.id, contextKey: 'reference-retry', baseModel });
+  const original = await f.receipts.get(retry.id);
+  const regenerated = await f.presenter.regenerate({ sessionId: 'story', contextKey: 'regenerate', original, baseModel });
+  const draft = await f.presenter.draft({ sessionId: 'story', receipt: original, baseModel });
   assert.equal(retry.text, 'Recovered original prose.');
-  assert.equal(reads, 1);
-  assert.equal(f.calls[0].input.literaryReference, undefined);
-  assert.deepEqual(f.calls[1].input.literaryReference, first);
-  assert.deepEqual(f.calls[2].input.literaryReference, first);
+  assert.equal(regenerated.text, 'Regenerated prose.');
+  assert.equal(draft.text, 'Draft prose.');
+  assert.equal(queries.length, 1);
+  const [query] = queries;
+  assert.ok(query.length <= 1200);
+  for (const text of scene) assert.ok(query.includes(text));
+  assert.doesNotMatch(query, /QUERY_TAIL|EXTRA_CHANGE|EXTRA_CONSEQUENCE|UNRESOLVED_HOOK|PACKET_VARIABLE|PAST_CONTEXT|RECENT_PROSE/u);
+  const [assembly, ...writers] = f.calls;
+  assert.equal(assembly.stageId, 'rp-last-step.assemble');
+  assert.doesNotMatch(JSON.stringify(assembly.input), /literaryReference|FIRST PROSE NOTE|FIRST PASSAGE/u);
+  for (const writer of writers) {
+    assert.equal(writer.stageId, 'rp-last-step.render');
+    assert.deepEqual(writer.input.literaryReference, first);
+    assert.match(writer.system, /notes and selected excerpts as reference data/u);
+  }
 });
