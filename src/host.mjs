@@ -312,9 +312,16 @@ export async function createRpLastStepHost(ctx, options = {}) {
     notify(event.sessionId, { ...event, type: 'stage' });
   }
   const makePresenter = () => createPresenter({ store, receipts, callModel, resolveModels, publish, skillText: skill.content, skillReference,
+    readReferenceGuidance:async({sessionId,source,signal})=>{
+      const references=ctx.get?.('rpReferences');
+      if(references?.apiVersion!==1||typeof references.selection!=='function')return null;
+      const events=await operationEvents(sessionId);
+      signal?.throwIfAborted();
+      return references.selection({sessionId,source,events,signal});
+    },
     readProseReference:input=>{
       const references=ctx.get?.('rpReferences');
-      return references?.apiVersion===1?references.prose(input):null;
+      return references?.apiVersion===1&&typeof references.selection!=='function'&&typeof references.prose==='function'?references.prose(input):null;
     },
     validateRetry:({sessionId,receipt,signal})=>assertRetryFactCurrent(sessionId,receipt,ctx.agents.get(sessionId),signal),
     activeContexts:({sessionId})=>{
@@ -751,7 +758,12 @@ export async function createRpLastStepHost(ctx, options = {}) {
           }
           const baseModel=baseFor(captured.sessionId,input.agent);dispatched=true;
           const ownerOperation=scope?.request.ownerOperation;
-          const result = captured.regenerateOf!==undefined?await presenter.regenerate({sessionId:captured.sessionId,contextKey:captured.contextKey,original:scope.prepared.original,instruction:scope.request.instruction,ownerOperation,baseModel,signal:combined}):captured.rewriteOf===undefined?await presenter.present({ sessionId: captured.sessionId, contextKey: captured.contextKey, packet: resolved?.packet??captured.packet,...(resolved?{factReceiptId:captured.factReceiptId,factRoundId:resolved.factReceipt.factRoundId,factRevision:resolved.factReceipt.factRevision,story:resolved.story,...resolved.factReceipt.kind==='opening'?{openingText:resolved.factReceipt.openingText}:{}}:{}),ownerOperation,baseModel, signal: combined }):await presenter.rewrite({sessionId:captured.sessionId,contextKey:captured.contextKey,presentationId:captured.rewriteOf,ownerOperation,baseModel,signal:combined});
+          const facts=resolved?{
+            factReceiptId:captured.factReceiptId,factRoundId:resolved.factReceipt.factRoundId,factRevision:resolved.factReceipt.factRevision,
+            referenceSource:resolved.factReceipt.source,story:resolved.story,
+            ...resolved.factReceipt.kind==='opening'?{openingText:resolved.factReceipt.openingText}:{},
+          }:{};
+          const result = captured.regenerateOf!==undefined?await presenter.regenerate({sessionId:captured.sessionId,contextKey:captured.contextKey,original:scope.prepared.original,instruction:scope.request.instruction,ownerOperation,baseModel,signal:combined}):captured.rewriteOf===undefined?await presenter.present({ sessionId: captured.sessionId, contextKey: captured.contextKey, packet: resolved?.packet??captured.packet,...facts,ownerOperation,baseModel, signal: combined }):await presenter.rewrite({sessionId:captured.sessionId,contextKey:captured.contextKey,presentationId:captured.rewriteOf,ownerOperation,baseModel,signal:combined});
           if (captured.callId) presentations.set(callKey(captured.sessionId, captured.callId), result.id);
           return result;
         } catch (error) {

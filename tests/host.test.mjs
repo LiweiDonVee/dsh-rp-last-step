@@ -229,6 +229,44 @@ async function revisionFixture(t,{legacy=false,stages,projection:providedProject
   return{...f,agent,events,counts,guards,canonical:async(args,preceding=[])=>{turn++;append('turn/start',{turn});const result=await canonical(args,turn,preceding);append('turn/end',{turn,reason:{kind:'completed'}});await f.ctx.flush();return result;},setFact:(id,revision)=>{activeReceiptId=id;factRevision=revision;},pending:id=>{pendingCandidateId=id;},setDispatchArgs:value=>{dispatchArgs=value;},setAccept:value=>{accept=value;}};
 }
 
+test('rp_present reads only GM references for the original fact source and skips automatic lookup when unselected',async t=>{
+  for(const kind of ['selected','no selection','unavailable','sibling binding']) await t.test(kind,async sub=>{
+    const f=await revisionFixture(sub),append=f.agent.session.append;
+    const start=append('turn/start',{turn:20});
+    const assistant=append('assistant/message',{turn:20,step:2,message:{role:'assistant',source:{kind:'model'},id:'factual-assistant',content:[{type:'tool-call',id:'proposal',name:'rp_propose_turn',arguments:'{}'}]}},{surfaceOp:'append'});
+    const factCall=append('tool/call',{turn:20,step:2,callId:'proposal',name:'rp_propose_turn'});
+    append('turn/end',{turn:20,reason:{kind:'completed'}});
+    const factSource={turnStartSeq:start.seq,callSeq:factCall.seq,callId:factCall.data.callId,assistantMessageId:assistant.data.message.id};
+    const presentation=f.services.rpGM.presentation;
+    f.services.rpGM.presentation=async input=>{const value=await presentation(input);return{...value,factReceipt:{...value.factReceipt,source:factSource}};};
+    const materials=[{axis:'prose',bookId:'coast',version:2,title:'Fictional coast',author:'Fixture',passages:[{index:0,text:'A short passage for the writer.'}]}];
+    let reads=0;
+    f.services.rpReferences={apiVersion:1,selection({sessionId,source,events}){
+      reads++;
+      assert.equal(sessionId,'story');assert.deepEqual(source,factSource);
+      assert.deepEqual(events.find(event=>event.seq===source.callSeq),factCall);
+      assert.equal(events.at(-1).data?.name,'rp_present');
+      if(kind==='no selection')return null;
+      if(kind==='unavailable')throw new Error('Reference storage offline');
+      return{schemaVersion:1,sessionId:kind==='sibling binding'?'different-story':sessionId,turnStartSeq:source.turnStartSeq,materials};
+    },prose(){assert.fail('This reference provider supports explicit selections');}};
+    const result=await f.canonical({factReceiptId:'fact-1'});
+    assert.equal(result.text,'Original prose.');assert.equal(reads,1);
+    const report=await f.host.material({sessionId:'story',presentationId:result.id});
+    const modelInput=stage=>JSON.stringify(f.calls[stage].request);
+    assert.doesNotMatch(modelInput(0),/literaryReferences|A short passage/);
+    if(kind==='selected'){
+      assert.match(modelInput(1),/literaryReferences/u);
+      assert.match(modelInput(1),/A short passage/u);
+      assert.deepEqual(report.compiled.referenceGuidance.materials,materials);
+    }else{
+      assert.doesNotMatch(modelInput(1),/literaryReferences|A short passage/);
+      assert.equal(report.compiled.referenceGuidance,undefined);
+    }
+    assert.equal((result.warnings??[]).some(item=>item.code==='REFERENCE_GUIDANCE_UNAVAILABLE'),['unavailable','sibling binding'].includes(kind));
+  });
+});
+
 test('ordinary last-in-batch presentation preserves canonical provenance, same-fact replay and state transfer',async t=>{
   const f=await revisionFixture(t),first=await f.canonical({factReceiptId:'fact-1'},[{id:'lookup-1',name:'lookup'}]);
   const record=(await f.host.narratives({sessionId:'story'})).records[0],assistant=f.events.find(event=>event.type==='assistant/message'),presentCall=f.events.find(event=>event.type==='tool/call'&&event.data.name==='rp_present');

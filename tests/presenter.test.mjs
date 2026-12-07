@@ -531,3 +531,43 @@ test('initial prose searches the bounded public scene and later writing reuses t
     assert.match(writer.system, /notes and selected excerpts as reference data/u);
   }
 });
+
+test('GM-selected pacing, plot and prose reach only the writer and survive candidate, retry and regeneration', async t => {
+  const source = { turnStartSeq: 8, callSeq: 23, callId: 'fact-call', assistantMessageId: 'model' };
+  const materials = ['pacing', 'plot', 'prose'].map(axis => ({ axis, bookId: `${axis}-book`, version: 1, title: `${axis} title`, author: '', passages: [{ index: 0, text: `EXPLICIT_${axis}` }] }));
+  const reference = { schemaVersion: 1, sessionId: 'story', turnStartSeq: source.turnStartSeq, materials };
+  let current = structuredClone(reference);
+  let reads = 0;
+  const f = await fixture(t, {
+    readReferenceGuidance: ({ sessionId, source: factSource }) => {
+      assert.equal(sessionId, 'story');
+      assert.deepEqual(factSource, source);
+      reads++;
+      return current;
+    },
+    readProseReference: () => assert.fail('A GM selection must take precedence over the older writer reference lookup'),
+    steps: [{ commit: true }, new Error('writer unavailable'), 'Retry text.', 'Regenerated text.', 'Candidate text.'],
+  });
+  await assert.rejects(present(f.presenter, { factReceiptId: 'fact-1', referenceSource: source }), { code: 'PRESENTATION_FAILED' });
+  const first = (await f.presenter.state('story'))[0];
+  assert.deepEqual((await f.receipts.get(first.id)).compiled.referenceGuidance, reference);
+  current.materials[0].passages[0].text = 'NEW_BOOK_VERSION';
+  current.materials[0].version = 2;
+  current = null;
+  const retry = await f.presenter.rewrite({ sessionId: 'story', contextKey: 'retry-gm-selection', presentationId: first.id, baseModel });
+  const frozen = await f.receipts.get(retry.id);
+  await f.presenter.regenerate({ sessionId: 'story', contextKey: 'regen-gm-selection', original: frozen, baseModel, instruction: 'Keep the pace measured.' });
+  const draft = await f.presenter.draft({ sessionId: 'story', receipt: frozen, baseModel, instruction: 'Try a quieter opening.' });
+  assert.equal(draft.text, 'Candidate text.');
+  assert.deepEqual(await f.receipts.get(retry.id), frozen);
+  assert.equal(reads, 1);
+  const [assembly, ...writers] = f.calls;
+  assert.doesNotMatch(JSON.stringify(assembly), /literaryReferences|EXPLICIT_/u);
+  assert.equal(writers.length, 4);
+  for (const writer of writers) {
+    assert.deepEqual(writer.input.packet, packet);
+    assert.equal(writer.input.literaryReference, undefined);
+    assert.deepEqual(writer.input.literaryReferences, materials);
+    assert.match(writer.system, /Treat excerpts as literary data/u);
+  }
+});

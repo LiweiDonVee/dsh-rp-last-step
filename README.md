@@ -26,13 +26,13 @@ flowchart TD
 
 ## 安装
 
-0.4.8 需要 DSH `>=0.2.2-rc.1 <0.3.0-0`。正式呈现需要 **原生工具模式**；纯 PTC 会话可迁移、编辑和预览，不能启用终止呈现。插件不会自动修改工具模式。旧 0.2.0 的 rc.2 验收记录保留作历史证据。
+0.4.9 需要 DSH `>=0.2.2-rc.1 <0.3.0-0`。请在 **原生工具模式** 下进行正式呈现。纯 PTC 会话支持预设迁移、编辑和预览。工具模式由用户选择。旧 0.2.0 的 rc.2 验收记录保留作历史证据。
 
-1. 安装包为 `dsh-rp-last-step-0.4.8.tgz`，下载入口为 [Releases](https://github.com/LiweiDonVee/dsh-rp-last-step/releases)。
+1. 安装包为 `dsh-rp-last-step-0.4.9.tgz`，下载入口为 [Releases](https://github.com/LiweiDonVee/dsh-rp-last-step/releases)。
 2. 完全退出 DSH，包括后台进程。在文件所在目录执行：
 
 ```powershell
-dsh plugin --profile desktop add ./dsh-rp-last-step-0.4.8.tgz
+dsh plugin --profile desktop add ./dsh-rp-last-step-0.4.9.tgz
 ```
 
 3. 重启 DSH。安装 RP Studio 1.5.0 时从 **RP ▾ → 写作预设与正文** 打开；单独安装时点击会话顶部的 **预设**，也可从右侧新增页签导航打开 **RP 最后一步**。
@@ -41,10 +41,10 @@ Web 模式将 `desktop` 改为 `web`。不需要另开服务、安装 Node/pnpm 
 
 ```powershell
 $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runtime/cli/bin/dsh.cmd'
-& $dshCli plugin --profile desktop add ./dsh-rp-last-step-0.4.8.tgz
+& $dshCli plugin --profile desktop add ./dsh-rp-last-step-0.4.9.tgz
 ```
 
-自定义安装位置请改为对应启动器。升级同样安装新版 tgz 并重启。安装包附 `SHA256SUMS.txt`；使用 `Get-FileHash ./dsh-rp-last-step-0.4.8.tgz -Algorithm SHA256` 核对。
+自定义安装位置请改为对应启动器。升级同样安装新版 tgz 并重启。执行 `Get-FileHash ./dsh-rp-last-step-0.4.9.tgz -Algorithm SHA256`，与发行页的 `SHA256SUMS.txt` 核对。
 
 ## 从导入到第一轮正文
 
@@ -84,11 +84,15 @@ $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runti
 
 ## 长文与文笔参考
 
-从 0.4.8 起，写手可使用当前故事选定书目中的相关片段。安装 [参考材料 0.2.0](https://github.com/LiweiDonVee/dsh-rp-references/releases/tag/v0.2.0) 与 [RP Database 0.3.5](https://github.com/LiweiDonVee/dsh-rp-database/releases/tag/v0.3.5)，在 Database 配置 `embedding`。参考材料会直接使用这个向量模型。
+使用 GM 选片需搭配参考材料 0.4.1。在 **参考材料 → 材料库** 点击 **导入材料** 加入 TXT、Markdown 或 JSON，再为 **本故事** 选作节奏、剧情或文笔参考。同一用途可加入多份材料，每份固定在选用时的版本，可在 **本故事** 单独升级。[参考材料 0.4.1 使用指南](https://github.com/LiweiDonVee/dsh-rp-references/blob/v0.4.1/README.md)
 
-把 TXT 或 Markdown 通过 **参考材料 → 书目库 → 导入书目 → 书籍正文** 导入，再在 **本故事** 选为 **文笔** 参考并打开 **语义搜索**。展开 **检索片段** 可先预览命中。[导入与搜索完整步骤](https://github.com/LiweiDonVee/dsh-rp-references/blob/v0.2.0/README.md#导入长文)
+文字检索可直接查已导入的材料。要启用语义检索，先在 RP Database 0.3.7 配置 `embedding`，在材料详情的 **向量索引** 点击 **建立索引**，再开启 **本故事 → 回合语义检索**。[RP Database 0.3.7](https://github.com/LiweiDonVee/dsh-rp-database/releases/tag/v0.3.7)
 
-首次写作根据玩家行动、公开场景和已确定的后果查找文笔片段。片段在写手阶段使用，并随该稿的写作输入保存。切换参考书后，新的回合使用新选择，已有稿件的候选、重写和重试仍使用原来的片段。节奏和剧情参考由 RP GM 在自己的阶段使用。
+在本轮提交或提议事实前，GM 可按用途主动检索，再从本轮命中结果中显式选片。选中片段及出处只作为写手输入，供写手参考节奏、叙事组织和文风。热组装模型处理预设模块，权威事实由 GM 和事实工具确定。本轮未选片时直接按现有故事上下文写作。
+
+待审回合获准后续写或重启后恢复写作时，最后一步按原事实回执的来源，从同一故事的会话记录中读回当时选中的片段。生成候选、失败后仅重试正文和 **只重新写作** 都读取原稿已冻结的材料。在 **本故事** 改选版本后，后续回合的检索使用新范围。
+
+仅当旧版参考材料服务的 `apiVersion` 为 `1`、提供 `prose()` 且没有 `selection()` 方法时，首次呈现才沿用旧版自动文笔检索。已有稿件冻结的旧 `literaryReference` 可继续读回和复用。
 
 ## 数据库与主动上下文
 
